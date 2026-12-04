@@ -498,9 +498,7 @@ async def museum_edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif field == "people":
         keyboard = await get_cancel_keyboard("museum_menu")
         if excursion_type == 'holiday':
-            max_cap = context.user_data.get('holiday_max_total') or await museum_service.get_date_max_capacity(context.user_data.get('museum_date', ''), excursion_type='holiday')
-            available = context.user_data.get('holiday_available_places', max_cap)
-            prompt = f"Оберіть або вкажіть нову кількість осіб (максимум {MuseumLimits.HOLIDAY_MAX_PER_BOOKING} людини, доступно місць: {available}):"
+            prompt = f"Оберіть або вкажіть нову кількість осіб (максимум {MuseumLimits.HOLIDAY_MAX_PER_BOOKING} людини):"
             kb_people = InlineKeyboardMarkup([
                 [InlineKeyboardButton("1 особа 👤", callback_data="museum_count:1"), InlineKeyboardButton("2 особи 👥", callback_data="museum_count:2")],
                 [InlineKeyboardButton("🚫 Скасувати", callback_data="museum_menu")]
@@ -510,7 +508,7 @@ async def museum_edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE):
             max_cap = context.user_data.get('regular_max_total') or await museum_service.get_date_max_capacity(context.user_data.get('museum_date', ''), excursion_type='regular')
             available = context.user_data.get('regular_available_places', max_cap)
             max_choice = min(MuseumLimits.REGULAR_MAX_PER_BOOKING, available) if available > 0 else MuseumLimits.REGULAR_MAX_PER_BOOKING
-            prompt = f"Вкажіть нову кількість осіб цифрою (максимум {max_choice}, доступно місць: {available}):"
+            prompt = f"Вкажіть нову кількість осіб цифрою (максимум {max_choice}):"
             await query.edit_message_text(prompt, reply_markup=keyboard)
         else:
             await query.edit_message_text("Вкажіть нову кількість осіб:", reply_markup=keyboard)
@@ -559,7 +557,7 @@ async def museum_get_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if count_exist >= max_total:
             keyboard_back = await get_back_keyboard("museum_menu")
             await query.edit_message_text(
-                text=f"😔 Вільні місця на цю дату закінчилися (досягнуто ліміт {max_total} осіб). КП 'ОМЕТ' приносить свої вибачення, зачекайте на доступну іншу святкову екскурсію. 🏛️",
+                text="😔 Вільні місця на цю дату закінчилися. КП 'ОМЕТ' приносить свої вибачення, зачекайте на доступну іншу святкову екскурсію. 🏛️",
                 reply_markup=keyboard_back
             )
             context.user_data.clear()
@@ -574,7 +572,7 @@ async def museum_get_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data['museum_participants'] = []
             context.user_data['museum_current_participant_idx'] = 0
             people_prompt = (
-                "ℹ️ На обрану дату залишилось <b>лише 1 вільне місце</b>. Автоматично обрано: 1 особа.\n\n"
+                "ℹ️ На обрану дату наразі доступний запис для 1 особи. Автоматично обрано: 1 особа.\n\n"
                 "👤 Введіть П.І.Б. відвідувача (тільки літери, довжина від 5 символів):"
             )
             context.user_data['dialog_message_id'] = await _edit_museum_dialog_message(
@@ -588,7 +586,7 @@ async def museum_get_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             people_prompt = (
                 f"Вкажіть кількість осіб у вашій групі (напишіть цифрою 1 чи 2 або оберіть кнопкою нижче).\n"
-                f"⚠️ Зверніть увагу: для святкової екскурсії максимальна кількість осіб в одній заявці — <b>{MuseumLimits.HOLIDAY_MAX_PER_BOOKING} людей</b> (Вільних місць на дату: {available}):"
+                f"⚠️ Зверніть увагу: для святкової екскурсії максимальна кількість осіб в одній заявці — <b>{MuseumLimits.HOLIDAY_MAX_PER_BOOKING} людей</b>:"
             )
             kb_people = InlineKeyboardMarkup([
                 [InlineKeyboardButton("1 особа 👤", callback_data="museum_count:1"), InlineKeyboardButton("2 особи 👥", callback_data="museum_count:2")],
@@ -608,7 +606,7 @@ async def museum_get_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if count_exist >= max_total:
             keyboard_back = await get_back_keyboard("museum_menu")
             await query.edit_message_text(
-                text=f"😔 Вільні місця на цю дату закінчилися (досягнуто ліміт {max_total} осіб). КП 'ОМЕТ' приносить свої вибачення, оберіть, будь ласка, іншу доступну дату. 🏛️",
+                text="😔 Вільні місця на цю дату закінчилися. КП 'ОМЕТ' приносить свої вибачення, оберіть, будь ласка, іншу доступну дату. 🏛️",
                 reply_markup=keyboard_back
             )
             context.user_data.clear()
@@ -624,7 +622,7 @@ async def museum_get_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data['museum_participants'] = []
             context.user_data['museum_current_participant_idx'] = 0
             people_prompt = (
-                "ℹ️ На обрану дату залишилось <b>лише 1 вільне місце</b>. Автоматично обрано: 1 особа.\n\n"
+                "ℹ️ На обрану дату наразі доступний запис для 1 особи. Автоматично обрано: 1 особа.\n\n"
                 "👤 Введіть П.І.Б. учасника (тільки літери, довжина від 5 символів):"
             )
             context.user_data['dialog_message_id'] = await _edit_museum_dialog_message(
@@ -638,7 +636,7 @@ async def museum_get_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             people_prompt = (
                 f"Вкажіть кількість осіб у вашій групі (напишіть цифрою від 1 до {max_choice}).\n"
-                f"⚠️ Зверніть увагу: для звичайної екскурсії максимальна кількість осіб в одній заявці — <b>{MuseumLimits.REGULAR_MAX_PER_BOOKING} осіб</b> (Вільних місць на дату: {available}):"
+                f"⚠️ Зверніть увагу: для звичайної екскурсії максимальна кількість осіб в одній заявці — <b>{MuseumLimits.REGULAR_MAX_PER_BOOKING} осіб</b>:"
             )
             context.user_data['dialog_message_id'] = await _edit_museum_dialog_message(
                 context,
@@ -705,10 +703,15 @@ async def museum_get_people_count(update: Update, context: ContextTypes.DEFAULT_
         max_cap = context.user_data.get('holiday_max_total') or await museum_service.get_date_max_capacity(context.user_data.get('museum_date', ''), 'holiday')
         available = context.user_data.get('holiday_available_places', max_cap)
         if count > available:
+            err_msg = (
+                "😔 Вільні місця на цю дату закінчилися."
+                if available <= 0
+                else "❌ На обрану дату наразі доступний запис лише для 1 особи. Будь ласка, введіть 1:"
+            )
             context.user_data['dialog_message_id'] = await _edit_museum_dialog_message(
                 context,
                 update.effective_chat.id,
-                f"❌ На обрану дату залишилося тільки {available} вільних місць. Будь ласка, введіть число від 1 до {available}:",
+                err_msg,
                 keyboard,
                 ParseMode.HTML
             )
@@ -727,10 +730,16 @@ async def museum_get_people_count(update: Update, context: ContextTypes.DEFAULT_
         max_cap = context.user_data.get('regular_max_total') or await museum_service.get_date_max_capacity(context.user_data.get('museum_date', ''), 'regular')
         available = context.user_data.get('regular_available_places', max_cap)
         if count > available:
+            if available <= 0:
+                err_msg = "😔 Вільні місця на цю дату закінчилися."
+            elif available == 1:
+                err_msg = "❌ На обрану дату наразі доступний запис лише для 1 особи. Будь ласка, введіть 1:"
+            else:
+                err_msg = f"❌ На обрану дату неможливо зареєструвати таку кількість осіб. Будь ласка, введіть число від 1 до {available}:"
             context.user_data['dialog_message_id'] = await _edit_museum_dialog_message(
                 context,
                 update.effective_chat.id,
-                f"❌ На обрану дату залишилося тільки {available} вільних місць. Будь ласка, введіть число від 1 до {available}:",
+                err_msg,
                 keyboard,
                 ParseMode.HTML
             )

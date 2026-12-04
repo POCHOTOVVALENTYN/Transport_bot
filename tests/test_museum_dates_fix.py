@@ -103,13 +103,71 @@ async def test_available_dates_range():
     print(f"   ✅ Successfully verified range {mock_called_range}")
 
 
+async def test_no_capacity_mentions_in_user_prompts():
+    print("🧪 [TEST 6] Testing that user prompts never expose seat limits or remaining counts...")
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from handlers.museum_handlers import museum_get_date
+
+    forbidden_substrings = [
+        "досягнуто ліміт",
+        "Вільних місць на дату",
+        "доступно місць",
+        "вільних місць.",
+        "лише 1 вільне місце",
+    ]
+
+    for exc_type in ("holiday", "regular"):
+        # Case A: Date is full (e.g. 20/20)
+        query = MagicMock()
+        query.answer = AsyncMock()
+        query.data = "museum_date:13.12.2026 12:00"
+        query.edit_message_text = AsyncMock()
+
+        update = MagicMock()
+        update.callback_query = query
+        update.effective_chat.id = 12345
+
+        context = MagicMock()
+        context.user_data = {"museum_type": exc_type}
+        context.bot.edit_message_text = AsyncMock()
+        context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=99))
+
+        count_method = "get_holiday_bookings_count" if exc_type == "holiday" else "get_bookings_count"
+        with patch.object(mh_service, "get_date_max_capacity", new=AsyncMock(return_value=20)), \
+             patch.object(mh_service, count_method, new=AsyncMock(return_value=20)):
+            await museum_get_date(update, context)
+
+        sent_text = query.edit_message_text.call_args.kwargs.get("text") or query.edit_message_text.call_args.args[0]
+        assert "20" not in sent_text, f"Capacity number leaked in {exc_type} full message: {sent_text}"
+        for forbidden in forbidden_substrings:
+            assert forbidden.lower() not in sent_text.lower(), f"Forbidden '{forbidden}' found in {exc_type}: {sent_text}"
+
+        # Case B: Date has available seats (e.g. 5/20 booked -> 15 available)
+        context_avail = MagicMock()
+        context_avail.user_data = {"museum_type": exc_type}
+        context_avail.bot.edit_message_text = AsyncMock()
+        context_avail.bot.send_message = AsyncMock(return_value=MagicMock(message_id=100))
+
+        with patch.object(mh_service, "get_date_max_capacity", new=AsyncMock(return_value=20)), \
+             patch.object(mh_service, count_method, new=AsyncMock(return_value=5)):
+            await museum_get_date(update, context_avail)
+
+        prompt_text = context_avail.bot.send_message.call_args.kwargs.get("text")
+        assert "15" not in prompt_text, f"Remaining count leaked in {exc_type} prompt: {prompt_text}"
+        for forbidden in forbidden_substrings:
+            assert forbidden.lower() not in prompt_text.lower(), f"Forbidden '{forbidden}' found in {exc_type}: {prompt_text}"
+
+    print("   ✅ Verified: no capacity limits or seat counts shown for holiday or regular excursions")
+
+
 async def run_all_tests():
     test_museum_singleton_identity()
     test_cache_invalidation_across_handlers()
     test_find_first_empty_row()
     test_flexible_date_parsing()
     await test_available_dates_range()
-    print("\n🎉 ALL 5 FIX UNIT TESTS PASSED SUCCESSFULLY!")
+    await test_no_capacity_mentions_in_user_prompts()
+    print("\n🎉 ALL 6 FIX UNIT TESTS PASSED SUCCESSFULLY!")
 
 
 if __name__ == "__main__":
