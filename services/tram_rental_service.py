@@ -1875,8 +1875,8 @@ def generate_rental_route_sheet_pdf(
 
     pdf.ln(3)
     pdf.set_font("DejaVu", "B", 8)
-    pdf.cell(0, 4, f"Маршрут подачі (Фаза 1): {' -> '.join(calc_output.phase_1_dispatch.stops_path)}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.cell(0, 4, f"Маршрут повернення (Фаза 3): {' -> '.join(calc_output.phase_3_return.stops_path)}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(0, 4.2, f"Маршрут подачі (Фаза 1): {' -> '.join(calc_output.phase_1_dispatch.stops_path)}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(0, 4.2, f"Маршрут повернення (Фаза 3): {' -> '.join(calc_output.phase_3_return.stops_path)}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     pdf.ln(5)
     pdf.set_font("DejaVu", "", 8)

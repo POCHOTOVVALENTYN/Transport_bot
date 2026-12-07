@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import smtplib
 import tempfile
 from email import encoders
@@ -368,12 +369,8 @@ def generate_rental_iban_invoice_pdf(
     )
     pdf.ln(3)
 
-    # 1. Блок банківських реквізитів Отримувача (на всю ширину 190 мм)
+    # 1. Блок банківських реквізитів Отримувача (на всю ширину 190 мм, адаптивна висота)
     top_y = pdf.get_y()
-    pdf.set_fill_color(255, 255, 255)
-    pdf.set_draw_color(80, 80, 80)
-    pdf.rect(10, top_y, 190, 48, "DF")
-
     pdf.set_xy(13, top_y + 2)
     pdf.set_font("DejaVu", "B", 9.5)
     pdf.cell(184, 5, "РЕКВІЗИТИ ОТРИМУВАЧА (ВИКОНАВЦЯ):", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -405,14 +402,19 @@ def generate_rental_iban_invoice_pdf(
 
     pdf.set_x(13)
     pdf.set_font("DejaVu", "B", 8.5)
-    pdf.cell(184, 5, payer_label[:110], new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(184, 4.5, payer_label, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     if addr and addr != "заповнюється при підписанні":
         pdf.set_x(13)
         pdf.set_font("DejaVu", "", 8)
-        pdf.cell(184, 5, f"Адреса: {addr}"[:110], new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        clean_addr_line = re.sub(r"\s*\n+\s*", "; ", addr)
+        pdf.multi_cell(184, 4.2, f"Адреса / реквізити: {clean_addr_line}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    block_end_y = max(top_y + 48, pdf.get_y() + 2)
+    pdf.set_draw_color(80, 80, 80)
+    pdf.rect(10, top_y, 190, block_end_y - top_y, "D")
 
     # 2. Призначення платежу (обов'язковий блок із захистом від виходу тексту за межі)
-    box_y = top_y + 51
+    box_y = block_end_y + 3
     pdf.set_fill_color(255, 255, 255)
     pdf.set_draw_color(80, 80, 80)
     pdf.rect(10, box_y, 190, 18, "DF")
@@ -675,8 +677,53 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
     if cust_type in ("legal_entity", "company", "юридична особа"):
         company_name = str(order_data.get("company_name") or full_name).strip()
         signer_title = str(order_data.get("signer_title") or "директора").strip()
-        signer_name = str(order_data.get("signer_name") or full_name).strip()
-        foundation_doc = str(order_data.get("foundation_doc") or "Статуту").strip()
+        raw_signer_name = str(order_data.get("signer_name") or full_name).strip()
+        raw_foundation = str(order_data.get("foundation_doc") or "").strip()
+
+        # Очищення введеного рядка підписанта від дублювання "діє на підставі ..." та посади
+        foundation_match = re.search(
+            r",?\s*(?:який|яка|що)?\s*(?:діє\s+)?на\s+підставі\s+(.+)$",
+            raw_signer_name,
+            flags=re.IGNORECASE,
+        )
+        extracted_foundation = ""
+        if foundation_match:
+            extracted_foundation = foundation_match.group(1).strip().rstrip(".,;")
+            raw_signer_name = raw_signer_name[: foundation_match.start()].strip().rstrip(".,;")
+
+        role_patterns = (
+            (r"^генеральн(?:ий|ого)\s+директор(?:а)?\s+", "генерального директора"),
+            (r"^виконавч(?:ий|ого)\s+директор(?:а)?\s+", "виконавчого директора"),
+            (r"^в\.?\s*о\.?\s+директор(?:а)?\s+", "в.о. директора"),
+            (r"^директор(?:а|ки)?\s+", "директора"),
+            (r"^керівник(?:а)?\s+", "керівника"),
+            (r"^голов(?:а|и)\s+правління\s+", "голови правління"),
+            (r"^голов(?:а|и)\s+", "голови"),
+            (r"^начальник(?:а)?\s+", "начальника"),
+            (r"^президент(?:а)?\s+", "президента"),
+            (r"^представник(?:а)?\s+", "представника"),
+        )
+        signer_name = raw_signer_name
+        for pat, genitive_role in role_patterns:
+            if re.match(pat, signer_name, flags=re.IGNORECASE):
+                signer_name = re.sub(pat, "", signer_name, count=1, flags=re.IGNORECASE).strip()
+                if not order_data.get("signer_title") or signer_title.lower() == "директора":
+                    signer_title = genitive_role
+                break
+
+        if raw_foundation and raw_foundation.lower() != "статуту":
+            foundation_doc = raw_foundation
+        elif extracted_foundation:
+            foundation_doc = extracted_foundation
+        else:
+            foundation_doc = raw_foundation or "Статуту"
+        foundation_doc = re.sub(
+            r"^(?:діє\s+)?на\s+підставі\s+",
+            "",
+            foundation_doc,
+            flags=re.IGNORECASE,
+        ).strip() or "Статуту"
+
         full_upper = company_name.upper()
 
         preamble_cust = (
@@ -698,8 +745,18 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
     elif cust_type in ("fop", "фоп"):
         full_upper = f"ФІЗИЧНА ОСОБА-ПІДПРИЄМЕЦЬ {' '.join(tokens).upper()}"
         sig_name = f"{tokens[1]} {tokens[0].upper()}" if len(tokens) >= 2 else full_name
+        raw_fop_foundation = str(order_data.get("foundation_doc") or "").strip()
+        if raw_fop_foundation and raw_fop_foundation.lower() not in ("заповнюється при підписанні", "—", "-"):
+            fop_foundation = re.sub(
+                r"^(?:діє\s+)?на\s+підставі\s+",
+                "",
+                raw_fop_foundation,
+                flags=re.IGNORECASE,
+            ).strip()
+        else:
+            fop_foundation = "Виписки з Єдиного державного реєстру"
         preamble_cust = (
-            f"{full_upper}, що діє на підставі Виписки з Єдиного державного реєстру, далі – Замовник"
+            f"{full_upper}, що діє на підставі {fop_foundation}, далі – Замовник"
         )
         section7_lines = [
             f"ФОП {full_name.upper()}",

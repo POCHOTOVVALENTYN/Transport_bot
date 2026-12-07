@@ -285,8 +285,32 @@ async def test_legal_revisions_fire_safety_and_department_comments():
     assert f"rental_staff:comment_client:{order.id}:legal" in l_callbacks
 
     d_callbacks = [b.callback_data for row in d_kb.inline_keyboard for b in row]
-    assert f"rental_staff:depot_assign:{order.id}" in d_callbacks
+    # До підпису Директора та оплати IBAN кнопка призначення вагона та водія має бути заблокована
+    assert f"rental_staff:depot_assign:{order.id}" not in d_callbacks
     assert f"rental_staff:vuptap_ok:{order.id}" not in d_callbacks
+
+    # Після підпису Директора та підтвердження оплати IBAN — активується Етап 4 у Депо
+    order_ready = await db.update_rental_order_fields(
+        order.id,
+        {
+            "legal_approved_by": "Юрист КП ОМЕТ",
+            "accounting_approved_by": "Бухгалтер КП ОМЕТ",
+            "status": "paid_confirmed",
+        },
+    )
+    d_ready_kb = build_depot_order_keyboard(order_ready)
+    d_ready_callbacks = [b.callback_data for row in d_ready_kb.inline_keyboard for b in row]
+    assert f"rental_staff:depot_assign:{order.id}" in d_ready_callbacks
+
+    # Повертаємо у стан awaiting_signature для наступної частини тесту
+    order = await db.update_rental_order_fields(
+        order.id,
+        {
+            "legal_approved_by": None,
+            "accounting_approved_by": None,
+            "status": "awaiting_signature",
+        },
+    )
 
     # 2. Сценарій повернення договору на правки Юридичним відділом (через попереднє підтвердження)
     bot_mock = SimpleNamespace(

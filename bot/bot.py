@@ -815,6 +815,7 @@ class TransportBot:
                 ],
                 States.RENTAL_SELECT_SIGNING_SCENARIO: [
                     CallbackQueryHandler(rental_handle_signing_selected, pattern="^rental_sign:"),
+                    CallbackQueryHandler(_render_date_selection, pattern="^rental_back_date$"),
                     CallbackQueryHandler(_render_wialon_calculation_and_extras, pattern="^rental_back_extras$"),
                 ],
                 States.RENTAL_SAFETY_BRIEFING: [
@@ -954,7 +955,7 @@ class TransportBot:
             states={
                 States.RENTAL_UPLOAD_SIGNED_DOC: [
                     MessageHandler(
-                        (filters.Document.ALL | filters.PHOTO) & ~filters.COMMAND,
+                        (filters.Document.ALL | filters.PHOTO | filters.TEXT) & ~filters.COMMAND,
                         rental_receive_uploaded_document,
                     ),
                     CallbackQueryHandler(rental_finish_upload_batch, pattern="^rental_upload_finish:\\d+$"),

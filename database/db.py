@@ -1014,8 +1014,20 @@ class Database:
         order_uid = f"RNT-{date_str}-{short_uuid}"
 
         async with self.session_factory() as session:
-            count_res = await session.execute(select(func.count(RentalOrder.id)))
-            seq_num = (count_res.scalar() or 0) + 1
+            year_prefix = f"{now_dt.year}-"
+            existing_nums_res = await session.execute(
+                select(RentalOrder.contract_number).where(
+                    RentalOrder.contract_number.like(f"{year_prefix}%")
+                )
+            )
+            max_seq = 0
+            for (cnum,) in existing_nums_res.all():
+                if not cnum:
+                    continue
+                parts = str(cnum).split("-")
+                if len(parts) >= 2 and parts[1].isdigit():
+                    max_seq = max(max_seq, int(parts[1]))
+            seq_num = max_seq + 1
             contract_number = data.get("contract_number") or f"{now_dt.year}-{seq_num:04d}-О"
 
             via_loops = data.get("via_loops", [])
@@ -1205,10 +1217,16 @@ class Database:
                     RentalOrder.status == "awaiting_signature",
                     RentalOrder.slot_lock_expires_at.isnot(None),
                     RentalOrder.slot_lock_expires_at <= check_dt,
+                    RentalOrder.signed_file_id.is_(None),
+                    RentalOrder.payment_file_id.is_(None),
                 )
             )
             candidates = list(res.scalars().all())
             for order in candidates:
+                has_signed_batch = bool(order.signed_files_json and order.signed_files_json not in ("[]", "null", ""))
+                has_payment_batch = bool(order.payment_files_json and order.payment_files_json not in ("[]", "null", ""))
+                if has_signed_batch or has_payment_batch:
+                    continue
                 order.status = "expired_36h"
                 order.updated_at = check_dt
                 session.add(

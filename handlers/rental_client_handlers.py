@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import html
 import json
 import os
 import re
@@ -301,19 +302,19 @@ async def show_rental_rules_info(update: Update, context: ContextTypes.DEFAULT_T
     text = (
         "📋 <b>ПРАВИЛА ОРЕНДИ ТА ТАРИФИ КП «ОМЕТ»</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "1️⃣ <b>Як розраховується орендний час за телеметрією Wialon:</b>\n"
-        "• <b>Фаза 1 (Подача):</b> виїзд вагона з депо ВРМ до розворотного кільця посадки.\n"
+        "1️⃣ <b>Як розраховується орендний час по маршрутній мережі КП «ОМЕТ»:</b>\n"
+        "• <b>Фаза 1 (Подача):</b> виїзд вагона з депо ВРМ до початкової зупинки / розворотного кільця посадки.\n"
         "• <b>Фаза 2 (Орендний рейс):</b> рух у загальному потоці трамвайної мережі Одеси + час узгодженої стоянки на кільцях.\n"
-        "• <b>Фаза 3 (Заїзд):</b> повернення вагона від кільця висадки у депо ВРМ.\n"
-        "• База нарахування — <b>загальний час зайнятості вагона від виїзду з депо до повернення</b>: max(60, Час Wialon) × 72,30 грн.\n\n"
-        "2️⃣ <b>Чому посадка здійснюється на розворотних кільцях:</b>\n"
+        "• <b>Фаза 3 (Заїзд):</b> повернення вагона від кінцевої зупинки у депо ВРМ.\n"
+        "• База нарахування — <b>загальний час зайнятості вагона від виїзду з депо до повернення</b> (збігається з Маршрутним листом): max(60 хв, Загальний час рейсу) × 72,30 грн/хв.\n\n"
+        "2️⃣ <b>Чому тривалі зупинки здійснюються на розворотних кільцях:</b>\n"
         "Щоб не затримувати регулярний рух міських трамваїв на лінійних зупинках, "
-        "посадка пасажирів, святкове оформлення, фотозупинки та висадка проводяться виключно на офіційних розворотних кільцях міста.\n\n"
+        "святкове оформлення, фотозупинки та стоянка проводяться виключно на офіційних розворотних кільцях міста.\n\n"
         "3️⃣ <b>Два варіанти підписання договору:</b>\n"
         "• 📱 <b>Електронний договір (Дія.Підпис / КЕП .p7s):</b> замовлення щонайменше за <b>3 дні</b> до рейсу.\n"
         "• 🏢 <b>Паперовий договір в Управлінні КП (вул. Водопровідна, 1):</b> замовлення щонайменше за <b>4 дні</b> до рейсу (бронь слоту діє <b>36 годин</b>).\n\n"
         "4️⃣ <b>Офіційна безготівкова оплата IBAN:</b>\n"
-        "Оплата на рахунок КП «ОМЕТ» за офіційним стандартом QR-коду НБУ з обов'язковим призначенням платежу «у т.ч. ПДВ 20%»."
+        "Оплата здійснюється на офіційний рахунок IBAN КП «ОМЕТ» за сформованим Рахунком-фактурою з обов'язковим призначенням платежу «у т.ч. ПДВ 20%»."
     )
     keyboard = [
         [InlineKeyboardButton("🚋 Оформити замовлення", callback_data="rental_start_wizard")],
@@ -807,6 +808,8 @@ async def rental_handle_stop_selected(update: Update, context: ContextTypes.DEFA
         draft["pickup_stop"] = chosen_stop
         draft["pickup_platform_id"] = pid
         draft["pickup_direction"] = f"{chosen_stop} ({chosen_direction_label})" if chosen_direction_label else chosen_stop
+        if draft.pop("_editing_pickup_from_dash", False) and draft.get("dropoff_stop"):
+            return await _render_route_dashboard(update, context)
         draft["via_loops"] = []
         draft["via_points"] = []
         return await _render_stop_selection_hub(update, context, step="via")
@@ -978,6 +981,7 @@ async def _save_via_point_and_continue(
 async def _render_route_dashboard(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
+    error_msg: Optional[str] = None,
 ) -> int:
     """
     Екран 4: Дашборд перегляду та точкового редагування створеного маршруту.
@@ -1012,6 +1016,8 @@ async def _render_route_dashboard(
         f"⏱️ <b>Загальний час зупинок на кільцях:</b> {total_wait} хв (тарифікується)\n\n"
         "Ви можете затвердити маршрут або відкоригувати окремі точки:"
     )
+    if error_msg:
+        text = f"⚠️ <b>{html.escape(error_msg)}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
 
     keyboard: list[list[InlineKeyboardButton]] = []
     if via_pts:
@@ -1050,6 +1056,7 @@ async def rental_handle_dashboard_callback(
         return await _render_stop_selection_hub(update, context, step="via")
 
     if data == "rental_dash_edit_pickup":
+        draft["_editing_pickup_from_dash"] = True
         return await _render_stop_selection_hub(update, context, step="pickup")
 
     if data == "rental_dash_edit_dropoff":
@@ -1201,7 +1208,11 @@ async def rental_handle_pickup_loop_selected(update: Update, context: ContextTyp
     loops = get_available_turning_loops(draft["transport_type"])
     if 0 <= idx < len(loops):
         draft["pickup_stop"] = loops[idx]
+        draft["pickup_direction"] = loops[idx]
+    if draft.pop("_editing_pickup_from_dash", False) and draft.get("dropoff_stop"):
+        return await _render_route_dashboard(update, context)
     draft["via_loops"] = []
+    draft["via_points"] = []
     return await _render_stop_selection_hub(update, context, step="via")
 
 
@@ -1294,12 +1305,38 @@ async def rental_handle_wait_selected(update: Update, context: ContextTypes.DEFA
 
 # ================= 4. КРОК 3: ВИБІР ДАТИ ТА БАЖАНОГО ЧАСУ ПОДАЧІ =================
 
+def _resolve_day_type(rental_date_str: Optional[str]) -> str:
+    """Повертає єдиний профіль дня ('WEEKEND' для Сб/Нд, 'WORKDAY' для Пн–Пт) для синхронізації ціни та маршрутного листа."""
+    if not rental_date_str:
+        return "WORKDAY"
+    try:
+        parsed = datetime.datetime.strptime(str(rental_date_str).strip(), "%d.%m.%Y").date()
+        return "WEEKEND" if parsed.weekday() >= 5 else "WORKDAY"
+    except Exception:
+        return "WORKDAY"
+
+
 async def _render_date_selection(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     error_msg: Optional[str] = None,
 ) -> int:
     draft = _get_draft(context)
+    pickup_stop = draft.get("pickup_stop")
+    dropoff_stop = draft.get("dropoff_stop")
+    via_loops = list(draft.get("via_loops") or [])
+    if pickup_stop and dropoff_stop and pickup_stop == dropoff_stop and not via_loops:
+        warn_msg = (
+            "Для кільцевого маршруту (посадка і кінцева збігаються) обов'язково "
+            "додайте хоча б одне проміжне розворотне кільце або змініть кінцеву зупинку!"
+        )
+        if update.callback_query:
+            try:
+                await update.callback_query.answer(warn_msg, show_alert=True)
+            except Exception:
+                pass
+        return await _render_route_dashboard(update, context, error_msg=warn_msg)
+
     min_date = datetime.date.today() + datetime.timedelta(days=3)
 
     weekdays_ua = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
@@ -1367,11 +1404,18 @@ async def rental_handle_date_text(update: Update, context: ContextTypes.DEFAULT_
         )
 
     min_date = datetime.date.today() + datetime.timedelta(days=3)
+    max_date = datetime.date.today() + datetime.timedelta(days=180)
     if parsed_date < min_date:
         return await _render_date_selection(
             update,
             context,
             error_msg=f"Мінімальний термін замовлення — не менше ніж за 3 дні (найближча дата: {min_date.strftime('%d.%m.%Y')}).",
+        )
+    if parsed_date > max_date:
+        return await _render_date_selection(
+            update,
+            context,
+            error_msg=f"Бронювання можливе не більше ніж на 180 днів наперед (до {max_date.strftime('%d.%m.%Y')}).",
         )
 
     draft = _get_draft(context)
@@ -1455,6 +1499,13 @@ async def rental_handle_custom_time_input(update: Update, context: ContextTypes.
         )
 
     h, m = int(match.group(1)), int(match.group(2))
+    if h < 6 or h > 22 or (h == 22 and m > 0):
+        return await _render_slot_selection(
+            update,
+            context,
+            error_msg="Оренда та подача трамвая можливі лише у дозволений час руху: з 06:00 до 22:00 (у зв'язку з комендантською годиною та нічним регламентом депо).",
+        )
+
     formatted_t = f"{h:02d}:{m:02d}"
     draft = _get_draft(context)
     draft["rental_time_slot"] = formatted_t
@@ -1475,7 +1526,7 @@ def _compute_draft_wialon_and_price(draft: Dict[str, Any]) -> None:
         intermediate_turning_loop=via_loops[0] if via_loops else None,
         wait_minutes_at_loop=int(draft.get("wait_minutes", 0)),
         total_wait_minutes=int(draft.get("wait_minutes", 0)),
-        day_type="WEEKEND",
+        day_type=_resolve_day_type(draft.get("rental_date")),
         departure_time=draft.get("rental_time_slot") or "12:00",
     )
     calc_out = calculate_rental_route(calc_input)
@@ -1630,6 +1681,29 @@ async def rental_handle_signing_selected(update: Update, context: ContextTypes.D
     await query.answer()
     scenario = query.data.split(":", 1)[1]
     draft = _get_draft(context)
+
+    if scenario == "paper" and draft.get("rental_date"):
+        try:
+            chosen_date = datetime.datetime.strptime(draft["rental_date"], "%d.%m.%Y").date()
+            min_paper_date = datetime.date.today() + datetime.timedelta(days=RENTAL_MIN_DAYS_PAPER)
+            if chosen_date < min_paper_date:
+                warn_text = (
+                    f"⚠️ <b>ПАПЕРОВИЙ ДОГОВІР ПОТРЕБУЄ ЩОНАЙМЕНШЕ {RENTAL_MIN_DAYS_PAPER} ДНІ ДО РЕЙСУ</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"Ви обрали дату поїздки <b>{draft['rental_date']}</b>, але для особистого підписання паперового договору в Управлінні КП «ОМЕТ» "
+                    f"найближча допустима дата — <b>{min_paper_date.strftime('%d.%m.%Y')} (+{RENTAL_MIN_DAYS_PAPER} дні)</b>.\n\n"
+                    f"Оберіть електронне підписання (КЕП / Дія.Підпис доступне за 3 дні) або змініть дату поїздки:"
+                )
+                warn_kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📱 Обрати електронний договір (Дія.Підпис / КЕП)", callback_data="rental_sign:kep")],
+                    [InlineKeyboardButton("📅 Обрати іншу дату (+4 дні)", callback_data="rental_back_date")],
+                    [InlineKeyboardButton("⬅️ Назад до калькуляції", callback_data="rental_back_extras")],
+                ])
+                await _send_or_edit(update, context, warn_text, warn_kb)
+                return States.RENTAL_SELECT_SIGNING_SCENARIO
+        except ValueError:
+            pass
+
     draft["signing_scenario"] = scenario
     return await _render_safety_briefing(update, context)
 
@@ -2667,100 +2741,109 @@ async def rental_finalize_order(update: Update, context: ContextTypes.DEFAULT_TY
     user = update.effective_user
     draft = _get_draft(context)
 
-    if int(user.id) != int(VALENTIN_ADMIN_ID):
-        active_orders = await db.get_user_active_rental_orders(user.id)
-        unpaid_pending = [
-            o for o in active_orders
-            if o.status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice", "awaiting_signature")
-        ]
-        if len(unpaid_pending) >= 2:
-            if query:
-                await query.answer(
-                    "⚠️ У Вас вже є 2 активні заявки на погодженні або підписанні. Завершіть їх оформлення у розділі «Мої діючі договори».",
-                    show_alert=True,
+    if context.user_data.get("_rental_order_creating"):
+        if query:
+            await query.answer("⏳ Заявка вже формується, зачекайте кілька секунд...", show_alert=False)
+        return States.RENTAL_FINAL_CONFIRM
+
+    context.user_data["_rental_order_creating"] = True
+    try:
+        if int(user.id) != int(VALENTIN_ADMIN_ID):
+            active_orders = await db.get_user_active_rental_orders(user.id)
+            unpaid_pending = [
+                o for o in active_orders
+                if o.status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice", "awaiting_signature")
+            ]
+            if len(unpaid_pending) >= 2:
+                if query:
+                    await query.answer(
+                        "⚠️ У Вас вже є 2 активні заявки на погодженні або підписанні. Завершіть їх оформлення у розділі «Мої діючі договори».",
+                        show_alert=True,
+                    )
+                limit_text = (
+                    "⚠️ <b>ПЕРЕВИЩЕНО ЛІМІТ ОДНОЧАСНИХ НЕОПЛАЧЕНИХ ЗАЯВОК (МАКСИМУМ 2)</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    "У Вас вже є 2 активні заявки, які очікують погодження часу або підписання договору.\n"
+                    "Будь ласка, перейдіть у розділ <b>«📂 Мої діючі договори та замовлення»</b> для продовження роботи з ними."
                 )
-            limit_text = (
-                "⚠️ <b>ПЕРЕВИЩЕНО ЛІМІТ ОДНОЧАСНИХ НЕОПЛАЧЕНИХ ЗАЯВОК (МАКСИМУМ 2)</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "У Вас вже є 2 активні заявки, які очікують погодження часу або підписання договору.\n"
-                "Будь ласка, перейдіть у розділ <b>«📂 Мої діючі договори та замовлення»</b> для продовження роботи з ними."
-            )
-            limit_kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("📂 Мої діючі договори та замовлення", callback_data="rental_my_contracts")],
-                [InlineKeyboardButton("🏠 Головне меню", callback_data="main_menu")],
-            ])
-            await _send_or_edit(update, context, limit_text, limit_kb)
-            return ConversationHandler.END
+                limit_kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📂 Мої діючі договори та замовлення", callback_data="rental_my_contracts")],
+                    [InlineKeyboardButton("🏠 Головне меню", callback_data="main_menu")],
+                ])
+                await _send_or_edit(update, context, limit_text, limit_kb)
+                return ConversationHandler.END
 
-    if query:
-        await query.answer("Передаємо заявку в Депо для погодження часу...")
+        if query:
+            await query.answer("Передаємо заявку в Депо для погодження часу...")
 
-    order = await db.create_rental_order(
-        {
-            "user_id": user.id,
-            "user_full_name": draft["user_full_name"],
-            "user_phone": draft["user_phone"],
-            "user_tax_id": draft.get("user_tax_id"),
-            "customer_type": draft.get("customer_type", "individual"),
-            "company_name": draft.get("company_name"),
-            "user_passport": draft.get("user_passport"),
-            "user_address": draft.get("user_address"),
-            "signer_name": draft.get("signer_name"),
-            "foundation_doc": draft.get("foundation_doc"),
-            "transport_type": draft["transport_type"],
-            "wagon_type": draft["wagon_title"],
-            "depot_code": draft["depot_code"],
-            "route_mode": draft["route_mode"],
-            "preset_name": draft.get("preset_name"),
-            "pickup_stop": draft["pickup_stop"],
-            "via_loops": draft.get("via_loops", []),
-            "dropoff_stop": draft["dropoff_stop"],
-            "wait_minutes": draft.get("wait_minutes", 0),
-            "extra_services": draft.get("selected_extras_titles", []),
-            "distance_pull_out_km": draft["distance_pull_out_km"],
-            "distance_route_km": draft["distance_route_km"],
-            "distance_pull_in_km": draft["distance_pull_in_km"],
-            "total_distance_km": draft["total_distance_km"],
-            "duration_pull_out_min": draft["duration_pull_out_min"],
-            "duration_route_min": draft["duration_route_min"],
-            "duration_pull_in_min": draft["duration_pull_in_min"],
-            "total_duration_min": draft["total_duration_min"],
-            "km_price_uah": draft["km_price_uah"],
-            "wait_price_uah": draft["wait_price_uah"],
-            "extras_price_uah": draft["extras_price_uah"],
-            "total_price_uah": draft["total_price_uah"],
-            "signing_scenario": draft["signing_scenario"],
-            "rental_date": draft["rental_date"],
-            "rental_time_slot": draft.get("rental_time_slot"),
-            "status": "pending_depot_time",
-            "safety_accepted": True,
-        }
-    )
+        order = await db.create_rental_order(
+            {
+                "user_id": user.id,
+                "user_full_name": draft["user_full_name"],
+                "user_phone": draft["user_phone"],
+                "user_tax_id": draft.get("user_tax_id"),
+                "customer_type": draft.get("customer_type", "individual"),
+                "company_name": draft.get("company_name"),
+                "user_passport": draft.get("user_passport"),
+                "user_address": draft.get("user_address"),
+                "signer_name": draft.get("signer_name"),
+                "foundation_doc": draft.get("foundation_doc"),
+                "transport_type": draft["transport_type"],
+                "wagon_type": draft["wagon_title"],
+                "depot_code": draft["depot_code"],
+                "route_mode": draft["route_mode"],
+                "preset_name": draft.get("preset_name"),
+                "pickup_stop": draft["pickup_stop"],
+                "via_loops": draft.get("via_loops", []),
+                "dropoff_stop": draft["dropoff_stop"],
+                "wait_minutes": draft.get("wait_minutes", 0),
+                "extra_services": draft.get("selected_extras_titles", []),
+                "distance_pull_out_km": draft["distance_pull_out_km"],
+                "distance_route_km": draft["distance_route_km"],
+                "distance_pull_in_km": draft["distance_pull_in_km"],
+                "total_distance_km": draft["total_distance_km"],
+                "duration_pull_out_min": draft["duration_pull_out_min"],
+                "duration_route_min": draft["duration_route_min"],
+                "duration_pull_in_min": draft["duration_pull_in_min"],
+                "total_duration_min": draft["total_duration_min"],
+                "km_price_uah": draft["km_price_uah"],
+                "wait_price_uah": draft["wait_price_uah"],
+                "extras_price_uah": draft["extras_price_uah"],
+                "total_price_uah": draft["total_price_uah"],
+                "signing_scenario": draft["signing_scenario"],
+                "rental_date": draft["rental_date"],
+                "rental_time_slot": draft.get("rental_time_slot"),
+                "status": "pending_depot_time",
+                "safety_accepted": True,
+            }
+        )
 
-    # Публікуємо картку на Етапі 1 ВИКЛЮЧНО в тему ДЕПО (без ВУПтаП, Юрвідділу та Бухгалтерії)
-    await post_or_update_staff_order_card(context, order.id)
+        # Публікуємо картку на Етапі 1 ВИКЛЮЧНО в тему ДЕПО (без ВУПтаП, Юрвідділу та Бухгалтерії)
+        await post_or_update_staff_order_card(context, order.id)
 
-    summary_text = (
-        f"⏳ <b>ЗАЯВКУ № {order.contract_number} ПЕРЕДАНО НА ПОГОДЖЕННЯ ЧАСУ В ДЕПО КП «ОМЕТ»</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🚊 <b>Транспорт:</b> {order.wagon_type} (Депо: {order.depot_code})\n"
-        f"📅 <b>Запитана дата та час подачі:</b> <b>{order.rental_date} о {order.rental_time_slot or 'узгоджується'}</b>\n"
-        f"📍 <b>Початкова зупинка:</b> {order.pickup_stop}\n"
-        f"💰 <b>Розрахована вартість:</b> <b>{format_money_ua(order.total_price_uah)} грн</b> (з ПДВ)\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🕘 <b>Важливе нагадування:</b>\n"
-        f"Заявки обробляються диспетчерами та фахівцями КП «ОМЕТ» <b>у робочий час підприємства (Пн–Пт з 08:00 до 17:00)</b>. "
-        f"Якщо Ви оформили заявку у неробочий або нічний час чи у вихідний день, відповідь надійде у найближчий робочий час.\n\n"
-        f"🔒 <b>Що далі:</b>\n"
-        f"1️⃣ Диспетчер Депо перевірить графік випуску вагона на <b>{order.rental_date} о {order.rental_time_slot}</b> та погодить час (або запропонує інший вільний час на цю дату).\n"
-        f"2️⃣ Тільки після погодження часу подачі бот автоматично надішле Вам у цей чат сформований <b>Договір оренди (PDF)</b> та <b>Рахунок-фактуру IBAN</b> для підписання та оплати."
-    )
-    keyboard = [
-        [InlineKeyboardButton("📂 Мої діючі договори та замовлення", callback_data="rental_my_contracts")],
-        [InlineKeyboardButton("🏠 Головне меню", callback_data="main_menu")],
-    ]
-    await _send_or_edit(update, context, summary_text, InlineKeyboardMarkup(keyboard))
-    return ConversationHandler.END
+        summary_text = (
+            f"⏳ <b>ЗАЯВКУ № {order.contract_number} ПЕРЕДАНО НА ПОГОДЖЕННЯ ЧАСУ В ДЕПО КП «ОМЕТ»</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🚊 <b>Транспорт:</b> {html.escape(str(order.wagon_type))} (Депо: {html.escape(str(order.depot_code))})\n"
+            f"📅 <b>Запитана дата та час подачі:</b> <b>{order.rental_date} о {order.rental_time_slot or 'узгоджується'}</b>\n"
+            f"📍 <b>Початкова зупинка:</b> {html.escape(str(order.pickup_stop))}\n"
+            f"💰 <b>Розрахована вартість:</b> <b>{format_money_ua(order.total_price_uah)} грн</b> (з ПДВ)\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🕘 <b>Важливе нагадування:</b>\n"
+            f"Заявки обробляються диспетчерами та фахівцями КП «ОМЕТ» <b>у робочий час підприємства (Пн–Пт з 08:00 до 17:00)</b>. "
+            f"Якщо Ви оформили заявку у неробочий або нічний час чи у вихідний день, відповідь надійде у найближчий робочий час.\n\n"
+            f"🔒 <b>Що далі:</b>\n"
+            f"1️⃣ Диспетчер Депо перевірить графік випуску вагона на <b>{order.rental_date} о {order.rental_time_slot}</b> та погодить час (або запропонує інший вільний час на цю дату).\n"
+            f"2️⃣ Тільки після погодження часу подачі бот автоматично надішле Вам у цей чат сформований <b>Договір оренди (PDF)</b> та <b>Рахунок-фактуру IBAN</b> для підписання та оплати."
+        )
+        keyboard = [
+            [InlineKeyboardButton("📂 Мої діючі договори та замовлення", callback_data="rental_my_contracts")],
+            [InlineKeyboardButton("🏠 Головне меню", callback_data="main_menu")],
+        ]
+        await _send_or_edit(update, context, summary_text, InlineKeyboardMarkup(keyboard))
+        return ConversationHandler.END
+    finally:
+        context.user_data.pop("_rental_order_creating", None)
 
 
 async def _send_order_pdf_package(
@@ -2832,6 +2915,7 @@ async def _send_order_pdf_package(
                 intermediate_turning_loop=via_loops[0] if via_loops else None,
                 wait_minutes_at_loop=order.wait_minutes,
                 total_wait_minutes=order.wait_minutes,
+                day_type=_resolve_day_type(order.rental_date),
                 departure_time=order.rental_time_slot or "12:00",
             )
         )
@@ -3157,35 +3241,90 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
     query = update.callback_query
     parts = query.data.split(":", 2)
     order_id = int(parts[1])
-    slot_time = parts[2]
+    slot_time = parts[2].replace("_", ":")
 
     order = await db.get_rental_order(order_id)
     if not order or order.user_id != update.effective_user.id:
         await query.answer("Замовлення не знайдено.", show_alert=True)
         return
 
-    await db.lock_rental_slot(
+    if order.status != "awaiting_slot_choice":
+        await query.answer(
+            "⏳ Вибір часу для цієї заявки вже закрито або час уже закріплено.",
+            show_alert=True,
+        )
+        return
+
+    locked = await db.lock_rental_slot(
         rental_date=order.rental_date,
         slot_time=slot_time,
         transport_type=order.transport_type,
         order_id=order.id,
     )
+    if not locked:
+        await query.answer(
+            "⚠️ На жаль, цей часовий слот уже зайнято. Оберіть інший запропонований час або зверніться до диспетчера.",
+            show_alert=True,
+        )
+        return
 
     now_dt = datetime.datetime.now()
     lock_hours = RENTAL_PAPER_LOCK_HOURS
     expires_at = now_dt + datetime.timedelta(hours=lock_hours)
-    updated = await db.update_rental_order_fields(
-        order.id,
-        {
-            "rental_time_slot": slot_time,
-            "depot_time_approved_by": f"Узгоджено клієнтом ({slot_time})",
-            "depot_time_approved_at": now_dt,
-            "traffic_approved_by": f"Узгоджено клієнтом ({slot_time})",
-            "traffic_approved_at": now_dt,
-            "slot_lock_expires_at": expires_at,
-            "status": "awaiting_signature",
-        },
-    )
+
+    # Перерахунок тривалості та вартості під новий обраний час подачі для 100% збігу з Маршрутним листом
+    update_fields: Dict[str, Any] = {
+        "rental_time_slot": slot_time,
+        "depot_time_approved_by": f"Узгоджено клієнтом ({slot_time})",
+        "depot_time_approved_at": now_dt,
+        "traffic_approved_by": f"Узгоджено клієнтом ({slot_time})",
+        "traffic_approved_at": now_dt,
+        "slot_lock_expires_at": expires_at,
+        "status": "awaiting_signature",
+    }
+    try:
+        via_loops = json.loads(order.via_loops_json or "[]")
+        engine_w_type = "retro" if ("Ретро" in order.wagon_type or "МТВ" in order.wagon_type or "914" in order.wagon_type) else "standard"
+        recalc = calculate_rental_route(
+            RentalCalculationInput(
+                order_id=order.contract_number,
+                transport_type=order.transport_type,
+                wagon_type=engine_w_type,
+                depot_base=order.depot_code,
+                pickup_stop=order.pickup_stop,
+                dropoff_stop=order.dropoff_stop,
+                via_loops=via_loops,
+                intermediate_turning_loop=via_loops[0] if via_loops else None,
+                wait_minutes_at_loop=order.wait_minutes,
+                total_wait_minutes=order.wait_minutes,
+                day_type=_resolve_day_type(order.rental_date),
+                departure_time=slot_time,
+            )
+        )
+        w_key = "open_914" if "914" in (order.wagon_type or "") else "retro_mtv"
+        price_bd = calculate_rental_price_breakdown(
+            RentalPriceInput(
+                wagon_key=w_key,
+                total_billable_km=recalc.total_billable_km,
+                total_duration_minutes=recalc.total_duration_minutes,
+                wait_minutes=order.wait_minutes,
+                extra_service_keys=[],
+            )
+        )
+        extras_keep = float(order.extras_price_uah or 0.0)
+        new_total = round(price_bd.time_price_uah + extras_keep, 2)
+        update_fields.update({
+            "duration_pull_out_min": recalc.phase_1_dispatch.motion_minutes,
+            "duration_route_min": recalc.phase_2_rental.motion_minutes,
+            "duration_pull_in_min": recalc.phase_3_return.motion_minutes,
+            "total_duration_min": recalc.total_duration_minutes,
+            "km_price_uah": price_bd.time_price_uah,
+            "total_price_uah": new_total,
+        })
+    except Exception as recalc_err:
+        logger.warning(f"Не вдалося перерахувати маршрут при зміні часу слоту {order.id}: {recalc_err}")
+
+    updated = await db.update_rental_order_fields(order.id, update_fields)
     await db.add_rental_audit_log(
         order_id=order.id,
         actor_id=order.user_id,
@@ -3339,6 +3478,29 @@ async def rental_receive_uploaded_document(update: Update, context: ContextTypes
         return ConversationHandler.END
 
     files_batch: List[Dict[str, Any]] = target.setdefault("files", [])
+    if len(files_batch) >= 10:
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        kb_limit = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    f"✅ Завершити завантаження та надіслати ({len(files_batch)} ф.)",
+                    callback_data=f"rental_upload_finish:{order.id}",
+                )
+            ],
+            [InlineKeyboardButton("🔄 Очистити список і додати заново", callback_data=f"rental_upload_clear:{order.id}")],
+        ])
+        await _send_or_edit(
+            update,
+            context,
+            "⚠️ <b>Досягнуто ліміту — максимум 10 файлів в одному пакеті.</b>\n"
+            "Натисніть кнопку нижче, щоб надіслати прикріплені файли до КП «ОМЕТ»:",
+            kb_limit,
+        )
+        return States.RENTAL_UPLOAD_SIGNED_DOC
+
     idx_next = len(files_batch) + 1
     file_id: Optional[str] = None
     file_name: str = f"Contract_{order.contract_number}_{idx_next}.pdf"
@@ -3604,9 +3766,6 @@ FIX_FIELD_LABELS_UA: Dict[str, str] = {
 async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Відкриває меню вибору реквізиту для оперативного виправлення та перегенерації PDF-договору."""
     query = update.callback_query
-    if query:
-        await query.answer()
-
     order_id = int(query.data.split(":")[1])
     order = await db.get_rental_order(order_id)
     if not order or order.user_id != update.effective_user.id:
@@ -3614,13 +3773,31 @@ async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFA
             await query.answer("Договір не знайдено.", show_alert=True)
         return ConversationHandler.END
 
+    if order.legal_approved_by or order.status in (
+        "cancelled",
+        "expired_36h",
+        "completed",
+        "vehicle_assigned",
+        "paid_confirmed",
+        "legal_approved",
+    ):
+        if query:
+            await query.answer(
+                "🔒 Редагування реквізитів заборонено: договір уже підписано Директором КП «ОМЕТ» або закрито.",
+                show_alert=True,
+            )
+        return ConversationHandler.END
+
+    if query:
+        await query.answer()
+
     cust_type = getattr(order, "customer_type", "individual") or "individual"
     text = (
         f"✏️ <b>ВИПРАВЛЕННЯ РЕКВІЗИТІВ ДОГОВОРУ № {order.contract_number}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"Поточні реквізити у договорі:\n"
-        f"• <b>ПІБ / Назва:</b> {order.company_name or order.user_full_name}\n"
-        f"• <b>РНОКПП / ЄДРПОУ:</b> <code>{order.user_tax_id or '—'}</code>\n"
+        f"• <b>ПІБ / Назва:</b> {html.escape(str(order.company_name or order.user_full_name))}\n"
+        f"• <b>РНОКПП / ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code>\n"
     )
     if cust_type == "individual":
         text += f"• <b>Паспорт / ID-картка:</b> <code>{getattr(order, 'user_passport', None) or '—'}</code>\n"

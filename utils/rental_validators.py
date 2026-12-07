@@ -46,6 +46,9 @@ def check_text_for_abuse_or_gibberish(text: str) -> Tuple[bool, Optional[str]]:
     if not cleaned:
         return False, "Поле не може бути порожнім."
 
+    if "<" in cleaned or ">" in cleaned:
+        return False, "Символи '<' та '>' заборонені в реквізитах договору. Використовуйте звичайні лапки «»."
+
     lower_val = cleaned.lower()
 
     if re.search(r"(https?://|www\.|t\.me/|\.com\b|\.ru\b|\.ua\b|@[a-zA-Z0-9_]{3,})", lower_val):
