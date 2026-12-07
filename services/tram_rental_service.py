@@ -31,7 +31,19 @@ logger = logging.getLogger(__name__)
 FONTS_DIR = BASE_DIR / "assets" / "fonts"
 ROUTE_SHEETS_DIR = BASE_DIR / "documents" / "route_sheets"
 SEED_JSON_PATH = BASE_DIR / "database" / "wialon_transit_seed.json"
+OMET_NORM_JSON_PATH = BASE_DIR / "database" / "omet_normative_timetables.json"
 SQLITE_DB_PATH = BASE_DIR / "transport_bot.db"
+MAX_VALID_TURN_DISTANCE_M = 650.0
+
+
+def _haversine_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute Haversine distance in meters between two WGS84 points."""
+    radius = 6371000.0
+    p1, l1, p2, l2 = map(math.radians, (lat1, lon1, lat2, lon2))
+    dlat = p2 - p1
+    dlon = l2 - l1
+    a = math.sin(dlat / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlon / 2.0) ** 2
+    return 2.0 * radius * math.asin(math.sqrt(a))
 
 # Types
 TransportType = Literal["TRAM", "TROLLEYBUS"]
@@ -638,6 +650,8 @@ class _WialonTransitNetwork:
             "TROLLEYBUS": defaultdict(list),
         }
         self.zero_runs: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+        self.omet_zero_runs: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self.omet_corridors: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.is_loaded: bool = False
 
     def load(self) -> None:
@@ -695,11 +709,34 @@ class _WialonTransitNetwork:
 
         for e in payload.get("directed_edges", []):
             vt = str(e["transport_type"]).upper()
+            if e.get("edge_kind") in ("TURN", "SWITCH"):
+                u_p = self.platforms_by_vt[vt].get(str(e["from_stop_id"]))
+                v_p = self.platforms_by_vt[vt].get(str(e["to_stop_id"]))
+                if u_p and v_p:
+                    gps_m = _haversine_distance_m(u_p["lat"], u_p["lon"], v_p["lat"], v_p["lon"])
+                    if gps_m > MAX_VALID_TURN_DISTANCE_M:
+                        continue
             self.adj[vt][str(e["from_stop_id"])].append(e)
 
         for z in payload.get("depot_zero_runs", []):
             t_key = z.get("terminal_key") or _canonical_stop_key(z["terminal_name"])
             self.zero_runs[(z["depot_code"], z["kind"], t_key)].append(z)
+
+        # Load official KP "OMET" normative timetables (zero-runs + inter-control-point corridors)
+        if OMET_NORM_JSON_PATH.exists():
+            try:
+                with open(OMET_NORM_JSON_PATH, "r", encoding="utf-8") as f:
+                    omet_data = json.load(f)
+                for oz in omet_data.get("depot_zero_runs", []):
+                    t_key = _canonical_stop_key(normalize_stop_name(oz["terminal_name"]))
+                    self.omet_zero_runs[(oz["depot_code"], oz["kind"], t_key)] = oz
+                for oc in omet_data.get("corridor_norms", []):
+                    vt = str(oc["vt"]).upper()
+                    fk = _canonical_stop_key(normalize_stop_name(oc["from"]))
+                    tk = _canonical_stop_key(normalize_stop_name(oc["to"]))
+                    self.omet_corridors[(vt, fk, tk)] = oc
+            except Exception as exc:
+                logger.warning("Failed to load OMET normative timetables %s: %s", OMET_NORM_JSON_PATH, exc)
 
         # Enrich TRAM_TRACK_GRAPH and TROLLEYBUS_TRACK_GRAPH with all stops so get_available_stops()
         # and stop-level lookups cover all 630 platforms
@@ -820,11 +857,11 @@ class _WialonTransitNetwork:
         # Also add Trolleybus depot ТрД node to TROLLEYBUS_TRACK_GRAPH
         if "ТрД" not in TROLLEYBUS_TRACK_GRAPH:
             TROLLEYBUS_TRACK_GRAPH["ТрД"] = [
-                ("вул. Інглезі", 1.15, 7),
-                ("вул. Варненська", 1.40, 8),
-                ("пл. Трибуни Героїв", 2.30, 10),
+                ("вул. Інглезі", 1.10, 4),
+                ("вул. Варненська", 1.40, 6),
+                ("пл. Трибуни Героїв", 2.30, 8),
             ]
-        for anchor_nb, akm, amin in [("вул. Інглезі", 1.15, 7), ("вул. Варненська", 1.40, 8), ("пл. Трибуни Героїв", 2.30, 10)]:
+        for anchor_nb, akm, amin in [("вул. Інглезі", 1.10, 4), ("вул. Варненська", 1.40, 6), ("пл. Трибуни Героїв", 2.30, 8)]:
             if anchor_nb in TROLLEYBUS_TRACK_GRAPH:
                 if all(nb != "ТрД" for nb, _, _ in TROLLEYBUS_TRACK_GRAPH[anchor_nb]):
                     TROLLEYBUS_TRACK_GRAPH[anchor_nb].append(("ТрД", akm, amin))
@@ -907,12 +944,31 @@ class _WialonTransitNetwork:
             if u_sid in dest_set:
                 total_km = round(cost_m / 1000.0, 2)
                 total_min = max(1, int(round(cost_sec / 60.0)))
+                source_tag = "OMET_GRAPH"
+
+                orig_ckey = _canonical_stop_key(normalize_stop_name(origin_name))
+                dest_ckey = _canonical_stop_key(normalize_stop_name(dest_name))
+                omet_norm = self.omet_corridors.get((transport_type, orig_ckey, dest_ckey))
+                if not omet_norm:
+                    omet_norm = self.omet_corridors.get(
+                        (transport_type, _canonical_stop_key(orig_disp), _canonical_stop_key(dest_disp))
+                    )
+                if omet_norm:
+                    total_km = round(float(omet_norm["distance_km"]), 2)
+                    if period_bucket in ("05-07", "19-24") and omet_norm.get("night_min"):
+                        total_min = int(omet_norm["night_min"])
+                    elif day_type == "WEEKEND" and omet_norm.get("weekend_min"):
+                        total_min = int(omet_norm["weekend_min"])
+                    else:
+                        total_min = int(omet_norm["workday_min"])
+                    source_tag = "OMET_NORMATIVE"
+
                 return {
                     "distance_km": total_km,
                     "duration_minutes": total_min,
                     "path": names_path,
                     "step_edges": edge_steps,
-                    "source": "WIALON",
+                    "source": source_tag,
                 }
 
             if (cost_sec, cost_m) > dist_map.get(u_sid, (float("inf"), float("inf"))):
@@ -961,7 +1017,47 @@ class _WialonTransitNetwork:
         norm_stop = normalize_stop_name(stop_name)
         stop_key = _canonical_stop_key(norm_stop)
 
-        # 1. Direct verified Wialon zero-run match
+        # 0. Official KP "OMET" normative zero-run (highest priority, backed by audited 67-sheet XLS)
+        omet_zr = self.omet_zero_runs.get((depot_code, kind, stop_key))
+        if omet_zr and str(omet_zr.get("transport_type", transport_type)).upper() == transport_type:
+            # Build realistic stop-by-stop path via depot anchor or cached zero-run waypoints
+            path_stops: List[str] = []
+            direct_candidates = self.zero_runs.get((depot_code, kind, stop_key), [])
+            if direct_candidates:
+                best_pts = min(direct_candidates, key=lambda c: (c["duration_min"], c["distance_km"]))
+                pts = [pt["name"] for pt in best_pts.get("points", []) if pt.get("name")]
+                if kind == "PULL_OUT":
+                    path_stops = [depot_code] + [p for p in pts if _canonical_stop_key(p) != stop_key] + [norm_stop]
+                else:
+                    path_stops = [norm_stop] + [p for p in pts if _canonical_stop_key(p) != stop_key] + [depot_code]
+            else:
+                depot_meta_z = self.depots.get(depot_code)
+                anchors_z = (depot_meta_z.get("anchor_stops", []) if depot_meta_z else []) or (
+                    ["станція Одеса-Товарна"] if depot_code == "ВРМ" else ["пл. Старосінна"]
+                )
+                sub_path = (
+                    self.find_platform_path(anchors_z[0], norm_stop, transport_type=transport_type, day_type=day_type, period_bucket=period_bucket)
+                    if kind == "PULL_OUT"
+                    else self.find_platform_path(norm_stop, anchors_z[0], transport_type=transport_type, day_type=day_type, period_bucket=period_bucket)
+                )
+                if sub_path and sub_path.get("path"):
+                    path_stops = ([depot_code] + sub_path["path"]) if kind == "PULL_OUT" else (sub_path["path"] + [depot_code])
+                else:
+                    path_stops = [depot_code, norm_stop] if kind == "PULL_OUT" else [norm_stop, depot_code]
+
+            dedup_omet_path = [path_stops[0]]
+            for nm in path_stops[1:]:
+                if _canonical_stop_key(nm) != _canonical_stop_key(dedup_omet_path[-1]):
+                    dedup_omet_path.append(nm)
+
+            return {
+                "distance_km": round(float(omet_zr["distance_km"]), 2),
+                "duration_minutes": int(omet_zr["duration_min"]),
+                "path": dedup_omet_path,
+                "source": "OMET_NORMATIVE",
+            }
+
+        # 1. Direct verified zero-run match
         direct_candidates = self.zero_runs.get((depot_code, kind, stop_key), [])
         if direct_candidates:
             # Choose shortest-duration verified Wialon candidate
@@ -1006,8 +1102,8 @@ class _WialonTransitNetwork:
                 anchor_km = float(azr["distance_km"])
                 anchor_min = int(azr["duration_min"])
             else:
-                anchor_km = 0.50 if depot_code in ("ВРМ", "ТД-1") else (0.95 if depot_code == "ТД-2" else 1.15)
-                anchor_min = 3 if depot_code in ("ВРМ", "ТД-1") else (4 if depot_code == "ТД-2" else 7)
+                anchor_km = 0.50 if depot_code in ("ВРМ", "ТД-1") else (0.95 if depot_code == "ТД-2" else 1.10)
+                anchor_min = 2 if depot_code == "ВРМ" else (3 if depot_code == "ТД-1" else (4 if depot_code == "ТД-2" else 4))
 
             if kind == "PULL_OUT":
                 sub = self.find_platform_path(
@@ -1594,25 +1690,18 @@ def calculate_tram_rental_trip(calc_input: RentalCalculationInput) -> RentalCalc
             "необхідно обов'язково вказати проміжне розворотне кільце!"
         )
 
-    # Decide routing function: use Wialon directed platform & zero-run engine when TROLLEYBUS,
-    # multi-loop, explicit departure_time, or non-legacy stop; use find_shortest_tram_path for
-    # standard single-loop tram queries so legacy baseline tests remain 100% exact.
-    use_wialon_directed = (
-        resolved_vt == "TROLLEYBUS"
-        or calc_input.departure_time is not None
-        or len(ordered_loops) > 1
-    )
+    # Always use the unified OMET-normative directed transit network engine
+    # (eliminates dual-engine divergence between departure_time=None and explicit departure_time)
+    effective_departure_time = calc_input.departure_time or "12:00"
 
     def _route_leg(u_stop: str, v_stop: str) -> Dict[str, Any]:
-        if use_wialon_directed:
-            return find_shortest_transit_path(
-                u_stop,
-                v_stop,
-                transport_type=resolved_vt,
-                departure_time=calc_input.departure_time,
-                day_type=calc_input.day_type,
-            )
-        return find_shortest_tram_path(u_stop, v_stop)
+        return find_shortest_transit_path(
+            u_stop,
+            v_stop,
+            transport_type=resolved_vt,
+            departure_time=effective_departure_time,
+            day_type=calc_input.day_type,
+        )
 
     # 4. Phase 1: Dispatch (нульовий виїзд)
     dispatch_path_data = _route_leg(resolved_base, calc_input.pickup_stop)
@@ -1680,7 +1769,7 @@ def calculate_tram_rental_trip(calc_input: RentalCalculationInput) -> RentalCalc
         total_phase_minutes=rental_motion + total_wait_min,
         stops_path=combined_path,
         detailed_stops=phase_2_detailed,
-        data_source="WIALON",
+        data_source="OMET_NORMATIVE",
     )
 
     # 6. Phase 3: Return to original depot base (нульовий заїзд)

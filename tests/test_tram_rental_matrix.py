@@ -65,12 +65,13 @@ def test_cross_city_rental_routes() -> None:
         assert result.total_motion_minutes > 0
         assert len(result.phase_2_rental.detailed_stops) >= 2
 
-        # Check realistic speeds across all 3 phases
+        # Check realistic speeds across all 3 phases (short depot gate maneuvers <1 km run at 5.5-8 km/h per OMET XLS)
         for phase in [result.phase_1_dispatch, result.phase_2_rental, result.phase_3_return]:
             assert phase.distance_km > 0
             assert phase.motion_minutes > 0
             speed_kmh = phase.distance_km / (phase.motion_minutes / 60.0)
-            assert 8.0 <= speed_kmh <= 32.0, (
+            min_speed = 5.5 if phase.distance_km < 1.0 else 8.0
+            assert min_speed <= speed_kmh <= 32.0, (
                 f"Unrealistic speed {speed_kmh:.1f} km/h on phase {phase.phase_number} ({phase.from_stop} -> {phase.to_stop})"
             )
 

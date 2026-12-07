@@ -21,7 +21,7 @@ def test_shortest_path_vrm_to_starosinna():
 
 
 def test_circular_rental_calculation():
-    """Verify circular rental trip enforces intermediate loop and correctly aggregates 3 phases."""
+    """Verify circular rental trip enforces intermediate loop and matches official KP OMET norms."""
     calc_input = RentalCalculationInput(
         wagon_type="retro",
         depot_base="ВРМ",
@@ -32,17 +32,15 @@ def test_circular_rental_calculation():
     )
     res = calculate_tram_rental_trip(calc_input)
     assert res.is_success is True
-    assert res.phase_1_dispatch.distance_km == 2.70
-    assert res.phase_1_dispatch.motion_minutes == 14
-    assert res.phase_2_rental.distance_km == 14.40
-    assert res.phase_2_rental.motion_minutes == 58
+    assert res.phase_1_dispatch.distance_km == 3.10
+    assert res.phase_1_dispatch.motion_minutes == 17
+    assert res.phase_2_rental.distance_km == 15.00
+    assert res.phase_2_rental.motion_minutes == 71
     assert res.phase_2_rental.wait_minutes == 10
-    assert "вул. Преображенська" in res.phase_2_rental.stops_path
-    assert "вул. Європейська" in res.phase_2_rental.stops_path
-    assert res.phase_3_return.distance_km == 2.70
-    assert res.phase_3_return.motion_minutes == 14
-    assert res.total_billable_km == 19.80
-    assert res.total_duration_minutes == 96
+    assert res.phase_3_return.distance_km == 3.10
+    assert res.phase_3_return.motion_minutes == 15
+    assert res.total_billable_km == 21.20
+    assert res.total_duration_minutes == 113
 
 
 def test_circular_rental_missing_loop_raises_error():

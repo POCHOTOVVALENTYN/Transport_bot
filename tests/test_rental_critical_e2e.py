@@ -135,7 +135,7 @@ async def test_crit_01_route_duration_sync_between_price_and_route_sheet():
             pickup_stop=draft["pickup_stop"],
             dropoff_stop=draft["dropoff_stop"],
             via_loops=draft["via_loops"],
-            intermediate_turning_loop=draft["via_loops"][0],
+            intermediate_loop=draft["via_loops"][0],
             wait_minutes_at_loop=draft["wait_minutes"],
             total_wait_minutes=draft["wait_minutes"],
             departure_time=draft["rental_time_slot"],
