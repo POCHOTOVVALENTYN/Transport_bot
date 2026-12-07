@@ -97,6 +97,10 @@ def test_map_assets_exist_and_thumbnails_within_telegram_limits():
         with Image.open(thumb_path) as img:
             assert img.width <= 320 and img.height <= 320
 
+    for hd_path in (TRAM_MAP_HD_PATH, TROLLEY_MAP_HD_PATH):
+        with Image.open(hd_path) as img:
+            assert img.width >= 2000 and img.height >= 3000
+
 
 def test_media_cache_lifecycle_invalidation_isolation_and_concurrency(tmp_path: Path):
     async def _run():
