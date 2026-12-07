@@ -1578,6 +1578,25 @@ def find_shortest_tram_path(origin: str, destination: str) -> Dict[str, Any]:
     return find_shortest_transit_path(origin, destination, transport_type="TRAM")
 
 
+def _distribute_proportional_int(raw_weights: List[float], target_total: int) -> List[int]:
+    """Distribute integer target_total proportionally across steps using largest-remainder method (strictly >= 0)."""
+    n = len(raw_weights)
+    if n == 0 or target_total <= 0:
+        return [0] * n
+    total_w = sum(max(0.0, float(w)) for w in raw_weights)
+    if total_w <= 0.0:
+        raw_weights = [1.0] * n
+        total_w = float(n)
+    exact = [max(0.0, float(w)) / total_w * target_total for w in raw_weights]
+    floors = [int(math.floor(x)) for x in exact]
+    remainder = target_total - sum(floors)
+    if remainder > 0:
+        order = sorted(range(n), key=lambda i: (exact[i] - floors[i], exact[i]), reverse=True)
+        for i in order[:remainder]:
+            floors[i] += 1
+    return floors
+
+
 def build_annotated_stops_path(
     path: List[str],
     intermediate_loop: Optional[str] = None,
@@ -1587,17 +1606,39 @@ def build_annotated_stops_path(
     target_total_km: Optional[float] = None,
     target_total_min: Optional[int] = None,
 ) -> List[StopPointInfo]:
-    """Build fully detailed, role-annotated list of stops with cumulative km and minutes."""
+    """Build fully detailed, role-annotated list of stops with monotonic cumulative km and minutes."""
     annotated: List[StopPointInfo] = []
     total_stops = len(path)
-    cum_km = 0.0
-    cum_min = 0
+    if total_stops == 0:
+        return annotated
 
     loops_list = list(via_loops or [])
     if intermediate_loop and intermediate_loop not in loops_list:
         loops_list.insert(0, intermediate_loop)
     loop_keys = {_canonical_stop_key(normalize_stop_name(lp)) for lp in loops_list if lp}
 
+    # 1. Collect raw edge weights across all consecutive stop pairs
+    raw_kms: List[float] = []
+    raw_mins: List[float] = []
+    for idx in range(1, total_stops):
+        w_km, w_min = get_edge_weight(path[idx - 1], path[idx], transport_type=transport_type)
+        raw_kms.append(max(0.01, float(w_km)))
+        raw_mins.append(max(0.5, float(w_min)))
+
+    # 2. Scale proportionally to exact OMET targets so cumulative values never jump backward
+    if target_total_km is not None and target_total_km > 0 and raw_kms:
+        target_centi_km = int(round(float(target_total_km) * 100.0))
+        scaled_kms = [c / 100.0 for c in _distribute_proportional_int(raw_kms, target_centi_km)]
+    else:
+        scaled_kms = [round(k, 2) for k in raw_kms]
+
+    if target_total_min is not None and target_total_min > 0 and raw_mins:
+        scaled_mins = _distribute_proportional_int(raw_mins, int(target_total_min))
+    else:
+        scaled_mins = [int(round(m)) for m in raw_mins]
+
+    cum_km = 0.0
+    cum_min = 0
     for idx, stop_name in enumerate(path):
         stop_key = _canonical_stop_key(stop_name)
         if idx == 0:
@@ -1610,18 +1651,16 @@ def build_annotated_stops_path(
             else:
                 role = "ПОЧАТКОВА ЗУПИНКА ПОСАДКИ"
         else:
-            prev_stop = path[idx - 1]
-            d_km, d_min = get_edge_weight(prev_stop, stop_name, transport_type=transport_type)
+            d_km = round(scaled_kms[idx - 1], 2)
+            d_min = int(scaled_mins[idx - 1])
             cum_km = round(cum_km + d_km, 2)
             cum_min += d_min
 
             if idx == total_stops - 1:
                 if target_total_km is not None and target_total_km > 0:
-                    d_km = round(max(0.05, target_total_km - (cum_km - d_km)), 2)
-                    cum_km = round(target_total_km, 2)
+                    cum_km = round(float(target_total_km), 2)
                 if target_total_min is not None and target_total_min > 0:
-                    d_min = max(1, target_total_min - (cum_min - d_min))
-                    cum_min = target_total_min
+                    cum_min = int(target_total_min)
 
                 if phase_kind == "dispatch":
                     role = "ПУНКТ ПОСАДКИ ЗАМОВНИКА"

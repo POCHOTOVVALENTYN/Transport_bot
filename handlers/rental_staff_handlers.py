@@ -337,8 +337,8 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
 
     if order.assigned_board_number:
         depot_mark = (
-            f"✅ Підтверджено: Борт №{order.assigned_board_number}, водій {order.assigned_driver_name or '—'} "
-            f"({order.assigned_driver_phone or '—'})"
+            f"✅ Підтверджено: Борт №{html.escape(str(order.assigned_board_number))}, водій {html.escape(str(order.assigned_driver_name or '—'))} "
+            f"({html.escape(str(order.assigned_driver_phone or '—'))})"
         )
     elif order.legal_approved_by and order.accounting_approved_by:
         depot_mark = "🟢 Заявка на випуск вагона активована — очікує борт і водія"
@@ -359,15 +359,16 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
         log_items = []
         for l in logs[:6]:
             t_str = l.created_at.strftime("%H:%M") if l.created_at else ""
-            log_items.append(f"• <i>{t_str}</i> <b>{l.actor_role}</b>: {l.details}")
+            log_items.append(f"• <i>{t_str}</i> <b>{html.escape(str(l.actor_role))}</b>: {html.escape(str(l.details))}")
         logs_block = "━━━━━━━━━━━━━━━━━━━━\n📜 <b>ДЕТАЛІЗОВАНИЙ ЖУРНАЛ ЗАМОВЛЕННЯ (AUDIT TRAIL):</b>\n" + "\n".join(log_items) + "\n"
 
+    safe_vuptap_name = html.escape(str(order.company_name or order.user_full_name))
     return (
         f"🚋 <b>ЗВЕДЕНА КАРТКА ЗАМОВЛЕННЯ № {order.contract_number}</b>\n"
         f"🆔 Код: <code>{order.order_uid}</code> | Статус: <b>{STATUS_LABELS_UA.get(order.status, order.status)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Замовник ({cust_type_label}):</b> {order.user_full_name}\n"
-        f"📞 <b>Телефон:</b> <code>{order.user_phone}</code> | <b>РНОКПП/ЄДРПОУ:</b> <code>{order.user_tax_id or '—'}</code>\n"
+        f"👤 <b>Замовник ({cust_type_label}):</b> {safe_vuptap_name}\n"
+        f"📞 <b>Телефон:</b> <code>{html.escape(str(order.user_phone))}</code> | <b>РНОКПП/ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code>\n"
         f"📅 <b>Дата та час подачі:</b> <b>{order.rental_date}</b> о <b>{order.rental_time_slot or 'ОЧІКУЄ СЛОТУ В ДЕПО'}</b>\n"
         f"⏳ <b>Контроль броні слоту (36 год):</b> до <b>{deadline_str}</b>\n"
         f"📝 <b>Формат договору:</b> {scenario_str}\n"
@@ -438,15 +439,15 @@ async def format_legal_card_text(order: RentalOrder) -> str:
         approval_str = "⏳ Очікує підписання Директором КП «ОМЕТ» та завантаження у бот"
 
     req_lines = [
-        f"• <b>ПІБ / Назва:</b> {order.company_name or order.user_full_name}",
-        f"• <b>РНОКПП / ЄДРПОУ:</b> <code>{order.user_tax_id or '—'}</code>",
+        f"• <b>ПІБ / Назва:</b> {html.escape(str(order.company_name or order.user_full_name))}",
+        f"• <b>РНОКПП / ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code>",
     ]
     if getattr(order, "user_passport", None):
-        req_lines.append(f"• <b>Паспорт / ID-картка:</b> <code>{order.user_passport}</code>")
+        req_lines.append(f"• <b>Паспорт / ID-картка:</b> <code>{html.escape(str(order.user_passport))}</code>")
     if getattr(order, "user_address", None):
-        req_lines.append(f"• <b>Адреса / Реквізити:</b> {order.user_address}")
+        req_lines.append(f"• <b>Адреса / Реквізити:</b> {html.escape(str(order.user_address))}")
     if getattr(order, "signer_name", None):
-        req_lines.append(f"• <b>Підписант / Виписка ЄДР:</b> {order.signer_name}")
+        req_lines.append(f"• <b>Підписант / Виписка ЄДР:</b> {html.escape(str(order.signer_name))}")
     req_block = "\n".join(req_lines)
 
     return (
@@ -510,8 +511,8 @@ async def format_accounting_card_text(order: RentalOrder) -> str:
     return (
         f"💳 <b>БУХГАЛТЕРІЯ: ПЕРЕВІРКА ОПЛАТИ ЗА ДОГОВОРОМ № {order.contract_number}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Платник (Замовник):</b> {order.company_name or order.user_full_name}\n"
-        f"🪪 <b>РНОКПП / ЄДРПОУ:</b> <code>{order.user_tax_id or '—'}</code> | 📞 <code>{order.user_phone}</code>\n"
+        f"👤 <b>Платник (Замовник):</b> {html.escape(str(order.company_name or order.user_full_name))}\n"
+        f"🪪 <b>РНОКПП / ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code> | 📞 <code>{html.escape(str(order.user_phone))}</code>\n"
         f"📅 <b>Дата та час рейсу:</b> <b>{order.rental_date} о {order.rental_time_slot or '—'}</b>\n"
         f"💰 <b>Загальна сума до сплати:</b> <b>{format_money_ua(total_val)} грн</b>\n"
         f"   • Сума без ПДВ: {format_money_ua(without_vat)} грн\n"
@@ -571,7 +572,7 @@ async def format_depot_card_text(order: RentalOrder) -> str:
         status_header = "⏳ ЧАС ПОГОДЖЕНО — ОЧІКУЄ ДОГОВОРУ ТА ОПЛАТИ"
 
     assigned_info = (
-        f"✅ Борт №{order.assigned_board_number}, водій: {order.assigned_driver_name} ({order.assigned_driver_phone})"
+        f"✅ Борт №{html.escape(str(order.assigned_board_number))}, водій: {html.escape(str(order.assigned_driver_name))} ({html.escape(str(order.assigned_driver_phone))})"
         if order.assigned_board_number
         else "⏳ Очікує призначення бортового № вагона та ПІБ водія"
     )
@@ -597,7 +598,7 @@ async def format_depot_card_text(order: RentalOrder) -> str:
     return (
         f"🚋 <b>{status_header} (ДОГОВІР № {order.contract_number})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Замовник:</b> {order.company_name or order.user_full_name} (<code>{order.user_phone}</code>)\n"
+        f"👤 <b>Замовник:</b> {html.escape(str(order.company_name or order.user_full_name))} (<code>{html.escape(str(order.user_phone))}</code>)\n"
         f"🚊 <b>Рухомий склад:</b> <b>{order.wagon_type}</b> (База: <b>{order.depot_code}</b>)\n"
         f"📅 <b>Дата та час подачі:</b> <b>{order.rental_date}</b> о <b>{order.rental_time_slot or 'час узгоджується'}</b>\n"
         f"📍 <b>Маршрут:</b> <b>{order.pickup_stop}</b> ➡️ [{via_str}] ➡️ <b>{order.dropoff_stop}</b>\n"
@@ -1074,6 +1075,13 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             )
         except Exception:
             pass
+        return
+
+    if order.status in ("cancelled", "expired_36h"):
+        await query.answer(
+            "🚫 Дія неможлива: цю заявку вже скасовано або прострочено (36 год).",
+            show_alert=True,
+        )
         return
 
     # --- ЕТАП 1: ПОГОДЖЕННЯ ЧАСУ ПОДАЧІ ВАГОНА В ДЕПО ---

@@ -3013,6 +3013,12 @@ async def rental_handle_resend_docs(update: Update, context: ContextTypes.DEFAUL
     if not order or order.user_id != update.effective_user.id:
         await query.answer("Замовлення не знайдено.", show_alert=True)
         return
+    if order.status in ("cancelled", "expired_36h"):
+        await query.answer(
+            "🚫 Цю заявку вже скасовано або прострочено (36 год). Оформіть нове замовлення в розділі оренди.",
+            show_alert=True,
+        )
+        return
     if order.status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice") and not getattr(order, "depot_time_approved_by", None):
         await query.answer(
             "⏳ Спочатку необхідно узгодити час подачі вагона з Депо (заявки обробляються у робочий час підприємства).",
@@ -3255,6 +3261,17 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
         )
         return
 
+    try:
+        proposed_list = json.loads(getattr(order, "proposed_times_json", "") or "[]")
+    except Exception:
+        proposed_list = []
+    if proposed_list and slot_time not in proposed_list:
+        await query.answer(
+            "⚠️ Обраний час не входить до списку слотів, запропонованих Депо для цієї заявки.",
+            show_alert=True,
+        )
+        return
+
     locked = await db.lock_rental_slot(
         rental_date=order.rental_date,
         slot_time=slot_time,
@@ -3390,6 +3407,13 @@ async def rental_start_upload_document(update: Update, context: ContextTypes.DEF
     order = await db.get_rental_order(order_id)
     if not order or order.user_id != update.effective_user.id:
         await query.answer("Договір не знайдено.", show_alert=True)
+        return ConversationHandler.END
+
+    if order.status in ("cancelled", "expired_36h", "completed"):
+        await query.answer(
+            "🚫 Завантаження файлів неможливе: цю заявку вже закрито, скасовано або прострочено.",
+            show_alert=True,
+        )
         return ConversationHandler.END
 
     if order.status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice") and not getattr(order, "depot_time_approved_by", None):
@@ -3598,6 +3622,11 @@ async def rental_finish_upload_batch(update: Update, context: ContextTypes.DEFAU
     if not order:
         context.user_data.pop("rental_upload_target", None)
         return ConversationHandler.END
+    if order.status in ("cancelled", "expired_36h", "completed"):
+        context.user_data.pop("rental_upload_target", None)
+        if query:
+            await query.answer("🚫 Заявку вже скасовано або закрито. Завантаження скасовано.", show_alert=True)
+        return ConversationHandler.END
 
     first_file = files_batch[0]
     file_id = first_file["file_id"]
@@ -3763,6 +3792,21 @@ FIX_FIELD_LABELS_UA: Dict[str, str] = {
 }
 
 
+def _is_order_locked_for_requisites(order: RentalOrder) -> bool:
+    """Повертає True, якщо реквізити договору вже заблоковані для редагування (підписано Директором або закрито)."""
+    return bool(
+        order.legal_approved_by
+        or order.status in (
+            "cancelled",
+            "expired_36h",
+            "completed",
+            "vehicle_assigned",
+            "paid_confirmed",
+            "legal_approved",
+        )
+    )
+
+
 async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Відкриває меню вибору реквізиту для оперативного виправлення та перегенерації PDF-договору."""
     query = update.callback_query
@@ -3773,14 +3817,7 @@ async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFA
             await query.answer("Договір не знайдено.", show_alert=True)
         return ConversationHandler.END
 
-    if order.legal_approved_by or order.status in (
-        "cancelled",
-        "expired_36h",
-        "completed",
-        "vehicle_assigned",
-        "paid_confirmed",
-        "legal_approved",
-    ):
+    if _is_order_locked_for_requisites(order):
         if query:
             await query.answer(
                 "🔒 Редагування реквізитів заборонено: договір уже підписано Директором КП «ОМЕТ» або закрито.",
@@ -3800,10 +3837,10 @@ async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFA
         f"• <b>РНОКПП / ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code>\n"
     )
     if cust_type == "individual":
-        text += f"• <b>Паспорт / ID-картка:</b> <code>{getattr(order, 'user_passport', None) or '—'}</code>\n"
-    text += f"• <b>Адреса / Реквізити:</b> {getattr(order, 'user_address', None) or '—'}\n"
+        text += f"• <b>Паспорт / ID-картка:</b> <code>{html.escape(str(getattr(order, 'user_passport', None) or '—'))}</code>\n"
+    text += f"• <b>Адреса / Реквізити:</b> {html.escape(str(getattr(order, 'user_address', None) or '—'))}\n"
     if cust_type in ("fop", "legal_entity"):
-        text += f"• <b>Підписант / Виписка ЄДР:</b> {getattr(order, 'signer_name', None) or '—'}\n"
+        text += f"• <b>Підписант / Виписка ЄДР:</b> {html.escape(str(getattr(order, 'signer_name', None) or '—'))}\n"
     text += (
         f"• <b>Телефон:</b> <code>{order.user_phone}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -3829,15 +3866,25 @@ async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFA
 async def rental_select_fix_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Запитує нове значення обраного реквізиту у клієнта."""
     query = update.callback_query
-    if query:
-        await query.answer()
-
     parts = query.data.split(":")
     order_id = int(parts[1])
     field_key = parts[2]
     order = await db.get_rental_order(order_id)
     if not order or order.user_id != update.effective_user.id:
+        if query:
+            await query.answer("Договір не знайдено.", show_alert=True)
         return ConversationHandler.END
+
+    if _is_order_locked_for_requisites(order):
+        if query:
+            await query.answer(
+                "🔒 Редагування реквізитів заборонено: договір уже підписано Директором КП «ОМЕТ» або закрито.",
+                show_alert=True,
+            )
+        return ConversationHandler.END
+
+    if query:
+        await query.answer()
 
     context.user_data["rental_fix_target"] = {
         "order_id": order.id,
@@ -3873,7 +3920,19 @@ async def rental_receive_fixed_requisite(update: Update, context: ContextTypes.D
     order_id = int(target["order_id"])
     field_key = target["field"]
     order = await db.get_rental_order(order_id)
-    if not order or len(new_val) < 2:
+    if not order:
+        context.user_data.pop("rental_fix_target", None)
+        return ConversationHandler.END
+    if _is_order_locked_for_requisites(order):
+        context.user_data.pop("rental_fix_target", None)
+        await _send_or_edit(
+            update,
+            context,
+            "🔒 Редагування реквізитів заборонено: договір уже підписано Директором КП «ОМЕТ» або закрито.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")]]),
+        )
+        return ConversationHandler.END
+    if len(new_val) < 2:
         return States.RENTAL_EDIT_REQUISITES
 
     updates: Dict[str, Any] = {}
