@@ -105,7 +105,6 @@ from handlers.admin_handlers import (
 from handlers.news_handlers import news_client_list, news_client_view
 from handlers.route_maps_handlers import (
     show_route_maps_menu,
-    show_route_map_preview,
     send_route_map_hd,
     show_route_maps_text_list,
 )
@@ -1024,8 +1023,7 @@ class TransportBot:
         self.app.add_handler(CallbackQueryHandler(show_education_menu, pattern="^education_menu$"))
 
         # --- ОБРОБНИКИ 2-ГО+ РІВНЯ (РОУТЕРИ) ---
-        self.app.add_handler(CallbackQueryHandler(show_route_map_preview, pattern="^routes_map:preview:(tram|trolley)$"))
-        self.app.add_handler(CallbackQueryHandler(send_route_map_hd, pattern="^routes_map:hd:(tram|trolley|both)$"))
+        self.app.add_handler(CallbackQueryHandler(send_route_map_hd, pattern="^routes_map:(hd|preview):(tram|trolley|both)$"))
         self.app.add_handler(CallbackQueryHandler(show_route_maps_text_list, pattern="^routes_map:text_list(:(tram|trolley))?$"))
         self.app.add_handler(CallbackQueryHandler(show_passes_list, pattern="^tickets:passes$"))
         self.app.add_handler(CallbackQueryHandler(handle_ticket_static, pattern="^tickets:"))

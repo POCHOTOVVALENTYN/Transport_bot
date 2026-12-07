@@ -5,7 +5,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
 from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
@@ -13,24 +12,20 @@ from telegram.error import BadRequest
 
 from config.settings import (
     TRAM_MAP_HD_PATH,
-    TRAM_MAP_PREVIEW_PATH,
     TRAM_MAP_THUMB_PATH,
     TROLLEY_MAP_HD_PATH,
-    TROLLEY_MAP_PREVIEW_PATH,
     TROLLEY_MAP_THUMB_PATH,
 )
 from database.db import Base
 from handlers.command_handlers import get_main_menu_keyboard
 from handlers.route_maps_handlers import (
     send_route_map_hd,
-    show_route_map_preview,
     show_route_maps_menu,
     show_route_maps_text_list,
 )
 from services.media_cache_service import (
     clear_runtime_media_cache,
     send_cached_media,
-    try_edit_cached_photo,
 )
 
 
@@ -43,22 +38,9 @@ async def _make_temp_session_factory(tmp_path: Path):
     return engine, factory
 
 
-def _make_fake_bot(bot_id: int = 1001, fail_cached_photo_once: bool = False):
-    upload_counter = {"photo_disk": 0, "photo_cached": 0, "doc_disk": 0, "doc_cached": 0}
+def _make_fake_bot(bot_id: int = 1001, fail_cached_doc_once: bool = False):
+    upload_counter = {"doc_disk": 0, "doc_cached": 0}
     state = {"failed_once": False}
-
-    async def fake_send_photo(chat_id, photo, caption=None, reply_markup=None, parse_mode=None):
-        if isinstance(photo, str):
-            if fail_cached_photo_once and not state["failed_once"]:
-                state["failed_once"] = True
-                raise BadRequest("Wrong file identifier/HTTP URL specified")
-            upload_counter["photo_cached"] += 1
-            return SimpleNamespace(message_id=500 + upload_counter["photo_cached"], photo=[SimpleNamespace(file_id=photo)])
-
-        await asyncio.sleep(0.02)
-        upload_counter["photo_disk"] += 1
-        new_id = f"tg_photo_{bot_id}_{upload_counter['photo_disk']}"
-        return SimpleNamespace(message_id=100 + upload_counter["photo_disk"], photo=[SimpleNamespace(file_id=new_id)])
 
     async def fake_send_document(
         chat_id,
@@ -70,10 +52,16 @@ def _make_fake_bot(bot_id: int = 1001, fail_cached_photo_once: bool = False):
         thumbnail=None,
     ):
         if isinstance(document, str):
+            if fail_cached_doc_once and not state["failed_once"]:
+                state["failed_once"] = True
+                raise BadRequest("Wrong file identifier/HTTP URL specified")
             assert filename is None
             assert thumbnail is None
             upload_counter["doc_cached"] += 1
-            return SimpleNamespace(message_id=700 + upload_counter["doc_cached"], document=SimpleNamespace(file_id=document))
+            return SimpleNamespace(
+                message_id=700 + upload_counter["doc_cached"],
+                document=SimpleNamespace(file_id=document),
+            )
 
         await asyncio.sleep(0.02)
         upload_counter["doc_disk"] += 1
@@ -87,7 +75,6 @@ def _make_fake_bot(bot_id: int = 1001, fail_cached_photo_once: bool = False):
 
     bot = SimpleNamespace(
         id=bot_id,
-        send_photo=AsyncMock(side_effect=fake_send_photo),
         send_document=AsyncMock(side_effect=fake_send_document),
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=900)),
         delete_message=AsyncMock(),
@@ -97,10 +84,8 @@ def _make_fake_bot(bot_id: int = 1001, fail_cached_photo_once: bool = False):
 
 def test_map_assets_exist_and_thumbnails_within_telegram_limits():
     for path in (
-        TRAM_MAP_PREVIEW_PATH,
         TRAM_MAP_HD_PATH,
         TRAM_MAP_THUMB_PATH,
-        TROLLEY_MAP_PREVIEW_PATH,
         TROLLEY_MAP_HD_PATH,
         TROLLEY_MAP_THUMB_PATH,
     ):
@@ -118,9 +103,9 @@ def test_media_cache_lifecycle_invalidation_isolation_and_concurrency(tmp_path: 
         clear_runtime_media_cache()
         engine, session_factory = await _make_temp_session_factory(tmp_path)
         try:
-            sample_file = tmp_path / "tram_map.jpg"
+            sample_file = tmp_path / "tram_map_hd.jpg"
             sample_thumb = tmp_path / "tram_thumb.jpg"
-            sample_file.write_bytes(b"tram-image-v1")
+            sample_file.write_bytes(b"tram-hd-image-v1")
             sample_thumb.write_bytes(b"thumb-bytes")
 
             bot_prod, prod_counts = _make_fake_bot(bot_id=1111)
@@ -132,101 +117,82 @@ def test_media_cache_lifecycle_invalidation_isolation_and_concurrency(tmp_path: 
                     send_cached_media(
                         bot=bot_prod,
                         chat_id=42,
-                        cache_key="map_tram_preview",
+                        cache_key="route_map_tram_hd",
                         file_path=sample_file,
-                        send_mode="photo",
-                        caption="Tram",
+                        send_mode="document",
+                        caption="Tram HD",
+                        filename="Odesa_Tram_Routes_Map.jpg",
+                        thumbnail_path=sample_thumb,
                         session_factory=session_factory,
                     )
                     for _ in range(5)
                 ]
             )
             assert len(results) == 5
-            assert prod_counts["photo_disk"] == 1
-            assert prod_counts["photo_cached"] == 4
+            assert prod_counts["doc_disk"] == 1
+            assert prod_counts["doc_cached"] == 4
 
-            # 2. Імітація рестарту бота (очищення RAM-кешу) -> має підтягнутися з SQLite без диска
+            # 2. Імітація рестарту бота (очищення RAM-кешу) -> підтягується з SQLite без диска
             clear_runtime_media_cache()
             await send_cached_media(
                 bot=bot_prod,
                 chat_id=42,
-                cache_key="map_tram_preview",
+                cache_key="route_map_tram_hd",
                 file_path=sample_file,
-                send_mode="photo",
-                caption="Tram after restart",
+                send_mode="document",
+                caption="Tram HD after restart",
+                filename="Odesa_Tram_Routes_Map.jpg",
+                thumbnail_path=sample_thumb,
                 session_factory=session_factory,
             )
-            assert prod_counts["photo_disk"] == 1
-            assert prod_counts["photo_cached"] == 5
+            assert prod_counts["doc_disk"] == 1
+            assert prod_counts["doc_cached"] == 5
 
             # 3. Ізоляція Dev-бота: інший bot_id виконує власне 1-разове завантаження
-            await send_cached_media(
+            msg_dev = await send_cached_media(
                 bot=bot_dev,
                 chat_id=99,
-                cache_key="map_tram_preview",
+                cache_key="route_map_tram_hd",
                 file_path=sample_file,
-                send_mode="photo",
-                caption="Tram dev",
+                send_mode="document",
+                caption="Tram HD dev",
+                filename="Odesa_Tram_Routes_Map.jpg",
+                thumbnail_path=sample_thumb,
                 session_factory=session_factory,
             )
-            assert dev_counts["photo_disk"] == 1
-            assert dev_counts["photo_cached"] == 0
+            assert dev_counts["doc_disk"] == 1
+            assert msg_dev.received_filename == "Odesa_Tram_Routes_Map.jpg"
+            assert msg_dev.had_thumbnail is True
 
             # 4. Заміна файлу на диску -> SHA-256 змінюється -> автоматичне перезавантаження
-            sample_file.write_bytes(b"tram-image-v2-high-resolution")
+            sample_file.write_bytes(b"tram-hd-image-v2-ultra-sharp")
             await send_cached_media(
                 bot=bot_prod,
                 chat_id=42,
-                cache_key="map_tram_preview",
+                cache_key="route_map_tram_hd",
                 file_path=sample_file,
-                send_mode="photo",
-                caption="Tram v2",
+                send_mode="document",
+                caption="Tram HD v2",
+                filename="Odesa_Tram_Routes_Map.jpg",
+                thumbnail_path=sample_thumb,
                 session_factory=session_factory,
             )
-            assert prod_counts["photo_disk"] == 2
+            assert prod_counts["doc_disk"] == 2
 
-            # 5. Self-healing fallback: якщо Telegram повернув BadRequest на кешований file_id -> перезалив
-            bot_flaky, flaky_counts = _make_fake_bot(bot_id=1111, fail_cached_photo_once=True)
+            # 5. Self-healing fallback: якщо Telegram повернув BadRequest -> перезалив із диска
+            bot_flaky, flaky_counts = _make_fake_bot(bot_id=1111, fail_cached_doc_once=True)
             await send_cached_media(
                 bot=bot_flaky,
                 chat_id=42,
-                cache_key="map_tram_preview",
-                file_path=sample_file,
-                send_mode="photo",
-                caption="Tram self heal",
-                session_factory=session_factory,
-            )
-            assert flaky_counts["photo_disk"] == 1
-
-            # 6. Режим document: 1-й раз передає filename і thumbnail, 2-й раз лише file_id
-            msg_doc_1 = await send_cached_media(
-                bot=bot_prod,
-                chat_id=42,
-                cache_key="map_tram_hd",
+                cache_key="route_map_tram_hd",
                 file_path=sample_file,
                 send_mode="document",
-                caption="Tram HD",
+                caption="Tram HD self heal",
                 filename="Odesa_Tram_Routes_Map.jpg",
                 thumbnail_path=sample_thumb,
                 session_factory=session_factory,
             )
-            assert prod_counts["doc_disk"] == 1
-            assert msg_doc_1.received_filename == "Odesa_Tram_Routes_Map.jpg"
-            assert msg_doc_1.had_thumbnail is True
-
-            await send_cached_media(
-                bot=bot_prod,
-                chat_id=42,
-                cache_key="map_tram_hd",
-                file_path=sample_file,
-                send_mode="document",
-                caption="Tram HD cached",
-                filename="Odesa_Tram_Routes_Map.jpg",
-                thumbnail_path=sample_thumb,
-                session_factory=session_factory,
-            )
-            assert prod_counts["doc_disk"] == 1
-            assert prod_counts["doc_cached"] == 1
+            assert flaky_counts["doc_disk"] == 1
         finally:
             await engine.dispose()
             clear_runtime_media_cache()
@@ -244,7 +210,7 @@ def test_main_menu_contains_route_maps_button_third():
     asyncio.run(_run())
 
 
-def test_route_maps_handlers_flow_and_offline_hd_persistence(tmp_path: Path, monkeypatch):
+def test_route_maps_hd_only_handlers_and_text_lists(tmp_path: Path, monkeypatch):
     async def _run():
         clear_runtime_media_cache()
         engine, session_factory = await _make_temp_session_factory(tmp_path)
@@ -254,89 +220,69 @@ def test_route_maps_handlers_flow_and_offline_hd_persistence(tmp_path: Path, mon
             bot, counts = _make_fake_bot(bot_id=7777)
             context = SimpleNamespace(bot=bot, user_data={})
 
-            # 1. Вхід у підменю з текстового головного меню
+            # 1. Вхід у підменю: кнопки ведуть одразу на HD-документи, без слова "доступність"
             query_menu = SimpleNamespace(
                 data="routes_maps_menu",
                 answer=AsyncMock(),
                 edit_message_text=AsyncMock(),
                 message=SimpleNamespace(text="Головне меню", message_id=10, delete=AsyncMock()),
             )
-            update_menu = SimpleNamespace(
-                callback_query=query_menu,
-                effective_chat=SimpleNamespace(id=555),
-                effective_user=SimpleNamespace(id=555),
+            await show_route_maps_menu(
+                SimpleNamespace(
+                    callback_query=query_menu,
+                    effective_chat=SimpleNamespace(id=555),
+                    effective_user=SimpleNamespace(id=555),
+                ),
+                context,
             )
-            await show_route_maps_menu(update_menu, context)
             query_menu.edit_message_text.assert_awaited_once()
+            menu_markup = query_menu.edit_message_text.call_args.kwargs["reply_markup"]
+            callbacks = [row[0].callback_data for row in menu_markup.inline_keyboard]
+            labels = [row[0].text for row in menu_markup.inline_keyboard]
+            assert "routes_map:hd:tram" in callbacks
+            assert "routes_map:hd:trolley" in callbacks
+            assert "routes_map:hd:both" in callbacks
+            assert all(":preview:" not in cb for cb in callbacks)
+            assert "📋 Текстовий список маршрутів" in labels
+            assert all("доступність" not in label.lower() for label in labels)
 
-            # 2. Перегляд прев'ю трамваїв (cold upload -> кеш + запис preview message_id)
-            query_tram = SimpleNamespace(
-                data="routes_map:preview:tram",
-                answer=AsyncMock(),
-                edit_message_media=AsyncMock(),
-                message=SimpleNamespace(text="Меню схем", photo=None, message_id=10, delete=AsyncMock()),
+            # 2. Вибір трамвайної схеми одразу шле HD-документ і НЕ додає в media_message_ids
+            await send_route_map_hd(
+                SimpleNamespace(
+                    callback_query=SimpleNamespace(data="routes_map:hd:tram", answer=AsyncMock()),
+                    effective_chat=SimpleNamespace(id=555),
+                    effective_user=SimpleNamespace(id=555),
+                ),
+                context,
             )
-            update_tram = SimpleNamespace(
-                callback_query=query_tram,
-                effective_chat=SimpleNamespace(id=555),
-                effective_user=SimpleNamespace(id=555),
-            )
-            await show_route_map_preview(update_tram, context)
-            assert counts["photo_disk"] == 1
-            assert len(context.user_data.get("media_message_ids", [])) == 1
+            assert counts["doc_disk"] == 1
+            assert "media_message_ids" not in context.user_data
 
-            # 3. Завантаження обох HD-файлів: обидва надсилаються як document і НЕ потрапляють у media_message_ids
-            preview_ids_before = list(context.user_data["media_message_ids"])
-            query_hd_both = SimpleNamespace(
-                data="routes_map:hd:both",
-                answer=AsyncMock(),
-                message=SimpleNamespace(message_id=preview_ids_before[0]),
+            # 3. Завантаження обох схем: трамвай береться з кешу, тролейбус заливається 1 раз
+            await send_route_map_hd(
+                SimpleNamespace(
+                    callback_query=SimpleNamespace(data="routes_map:hd:both", answer=AsyncMock()),
+                    effective_chat=SimpleNamespace(id=555),
+                    effective_user=SimpleNamespace(id=555),
+                ),
+                context,
             )
-            update_hd = SimpleNamespace(
-                callback_query=query_hd_both,
-                effective_chat=SimpleNamespace(id=555),
-                effective_user=SimpleNamespace(id=555),
-            )
-            await send_route_map_hd(update_hd, context)
             assert counts["doc_disk"] == 2
-            assert context.user_data["media_message_ids"] == preview_ids_before
+            assert counts["doc_cached"] == 1
 
-            # 4. Перемикання Трамвай -> Тролейбус -> Трамвай (другий перехід іде через edit_message_media!)
-            query_trolley = SimpleNamespace(
-                data="routes_map:preview:trolley",
-                answer=AsyncMock(),
-                edit_message_media=AsyncMock(),
-                message=SimpleNamespace(text=None, photo=[SimpleNamespace(file_id="x")], message_id=101, delete=AsyncMock()),
-            )
-            await show_route_map_preview(
+            # 4. Зворотна сумісність: старий callback routes_map:preview:trolley також видає HD з кешу
+            await send_route_map_hd(
                 SimpleNamespace(
-                    callback_query=query_trolley,
+                    callback_query=SimpleNamespace(data="routes_map:preview:trolley", answer=AsyncMock()),
                     effective_chat=SimpleNamespace(id=555),
                     effective_user=SimpleNamespace(id=555),
                 ),
                 context,
             )
-            assert counts["photo_disk"] == 2
+            assert counts["doc_disk"] == 2
+            assert counts["doc_cached"] == 2
 
-            # Тепер трамвай вже в кеші -> edit_message_media без нового send_photo
-            query_back_tram = SimpleNamespace(
-                data="routes_map:preview:tram",
-                answer=AsyncMock(),
-                edit_message_media=AsyncMock(),
-                message=SimpleNamespace(text=None, photo=[SimpleNamespace(file_id="y")], message_id=102, delete=AsyncMock()),
-            )
-            await show_route_map_preview(
-                SimpleNamespace(
-                    callback_query=query_back_tram,
-                    effective_chat=SimpleNamespace(id=555),
-                    effective_user=SimpleNamespace(id=555),
-                ),
-                context,
-            )
-            query_back_tram.edit_message_media.assert_awaited_once()
-            assert counts["photo_disk"] == 2
-
-            # 5. Текстовий інклюзивний перелік (трамваї та тролейбуси)
+            # 5. Текстовий список: без трамваїв 3, 6, 26 і без тексту про блекаут у тролейбусах
             query_text_tram = SimpleNamespace(
                 data="routes_map:text_list:tram",
                 answer=AsyncMock(),
@@ -357,7 +303,7 @@ def test_route_maps_handlers_flow_and_offline_hd_persistence(tmp_path: Path, mon
             assert "№ 26" not in tram_text
             assert "№ 7" in tram_text
 
-            query_text = SimpleNamespace(
+            query_text_trolley = SimpleNamespace(
                 data="routes_map:text_list:trolley",
                 answer=AsyncMock(),
                 edit_message_text=AsyncMock(),
@@ -365,21 +311,16 @@ def test_route_maps_handlers_flow_and_offline_hd_persistence(tmp_path: Path, mon
             )
             await show_route_maps_text_list(
                 SimpleNamespace(
-                    callback_query=query_text,
+                    callback_query=query_text_trolley,
                     effective_chat=SimpleNamespace(id=555),
                     effective_user=SimpleNamespace(id=555),
                 ),
                 context,
             )
-            query_text.edit_message_text.assert_awaited_once()
-            sent_text = query_text.edit_message_text.call_args.kwargs["text"]
-            assert "Тролейбусні маршрути" in sent_text
-            assert "№ 12" in sent_text
-            assert "блекаут" not in sent_text.lower()
-
-            menu_buttons = [row[0].text for row in query_menu.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard]
-            assert "📋 Текстовий список маршрутів" in menu_buttons
-            assert all("доступність" not in label.lower() for label in menu_buttons)
+            trolley_text = query_text_trolley.edit_message_text.call_args.kwargs["text"]
+            assert "Тролейбусні маршрути" in trolley_text
+            assert "№ 12" in trolley_text
+            assert "блекаут" not in trolley_text.lower()
         finally:
             await engine.dispose()
             clear_runtime_media_cache()
