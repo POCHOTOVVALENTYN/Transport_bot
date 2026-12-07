@@ -103,6 +103,12 @@ from handlers.admin_handlers import (
     admin_vacancy_edit_contact_value_input, admin_vacancy_edit_cancel
 )
 from handlers.news_handlers import news_client_list, news_client_view
+from handlers.route_maps_handlers import (
+    show_route_maps_menu,
+    show_route_map_preview,
+    send_route_map_hd,
+    show_route_maps_text_list,
+)
 from handlers.lost_items_handlers import show_lost_items_menu, show_lost_items_category
 from handlers.rental_client_handlers import (
     handle_client_pick_order_slot,
@@ -1006,6 +1012,7 @@ class TransportBot:
 
         # --- ОБРОБНИКИ МЕНЮ 1-ГО РІВНЯ ---
         self.app.add_handler(CallbackQueryHandler(realtime_transport, pattern="^realtime_transport$"))
+        self.app.add_handler(CallbackQueryHandler(show_route_maps_menu, pattern="^routes_maps_menu$"))
         self.app.add_handler(CallbackQueryHandler(news_client_list, pattern="^news_client_list(:.*)?$"))
         self.app.add_handler(CallbackQueryHandler(news_client_view, pattern="^news_client_view(:.*)?$"))
         self.app.add_handler(CallbackQueryHandler(show_tickets_menu, pattern="^tickets_menu$"))
@@ -1017,6 +1024,9 @@ class TransportBot:
         self.app.add_handler(CallbackQueryHandler(show_education_menu, pattern="^education_menu$"))
 
         # --- ОБРОБНИКИ 2-ГО+ РІВНЯ (РОУТЕРИ) ---
+        self.app.add_handler(CallbackQueryHandler(show_route_map_preview, pattern="^routes_map:preview:(tram|trolley)$"))
+        self.app.add_handler(CallbackQueryHandler(send_route_map_hd, pattern="^routes_map:hd:(tram|trolley|both)$"))
+        self.app.add_handler(CallbackQueryHandler(show_route_maps_text_list, pattern="^routes_map:text_list(:(tram|trolley))?$"))
         self.app.add_handler(CallbackQueryHandler(show_passes_list, pattern="^tickets:passes$"))
         self.app.add_handler(CallbackQueryHandler(handle_ticket_static, pattern="^tickets:"))
         self.app.add_handler(CallbackQueryHandler(send_rules_pdf, pattern="^info:rules$"))

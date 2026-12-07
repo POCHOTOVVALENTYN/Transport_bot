@@ -7,7 +7,7 @@ import uuid
 import datetime
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
-from sqlalchemy import Column, Integer, String, Float, Text, DateTime, func, Boolean, BigInteger, select, update, Index, text
+from sqlalchemy import Column, Integer, String, Float, Text, DateTime, func, Boolean, BigInteger, select, update, Index, UniqueConstraint, text
 from config.settings import DATABASE_URL
 from sqlalchemy.exc import OperationalError
 
@@ -720,6 +720,22 @@ class RentalAuditLog(Base):
     details = Column(Text, nullable=True)
 
 
+class TelegramMediaCache(Base):
+    """Персистентний кеш Telegram file_id для статичних файлів з автоінвалідацією за SHA-256."""
+    __tablename__ = "telegram_media_cache"
+    __table_args__ = (
+        UniqueConstraint("bot_id", "cache_key", name="uq_media_cache_bot_key"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    bot_id = Column(BigInteger, nullable=False)
+    cache_key = Column(String, nullable=False)
+    file_sha256 = Column(String, nullable=False)
+    file_id = Column(String, nullable=False)
+    send_mode = Column(String, nullable=False)
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+
 # --- Індекси ---
 Index("ix_feedbacks_status", Feedback.status)
 Index("ix_feedbacks_created_at", Feedback.created_at)
@@ -743,6 +759,7 @@ Index("ix_rental_slots_lookup", RentalDateSlot.rental_date, RentalDateSlot.trans
 Index("ix_rental_orders_user", RentalOrder.user_id, RentalOrder.status)
 Index("ix_rental_orders_status", RentalOrder.status)
 Index("ix_rental_audit_order", RentalAuditLog.order_id, RentalAuditLog.created_at)
+Index("ix_media_cache_bot_key", TelegramMediaCache.bot_id, TelegramMediaCache.cache_key)
 
 
 # ================= ГОЛОВНИЙ КЛАС DATABASE =================

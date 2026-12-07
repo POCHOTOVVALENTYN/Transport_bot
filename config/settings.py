@@ -71,6 +71,15 @@ MUSEUM_LOGO_IMAGE = IMAGES_PATH / "museum_logo.png"
 RENTAL_SERVICE_IMAGE = IMAGES_PATH / "rental_service.jpg"
 RENTAL_RETRO_HUB_IMAGE = IMAGES_PATH / "rental_retro_hub.jpg"
 
+# Схеми маршрутів електротранспорту (трамваї та тролейбуси)
+MAPS_PATH = BASE_DIR / "assets" / "maps"
+TRAM_MAP_PREVIEW_PATH = Path(os.getenv("TRAM_MAP_PREVIEW_PATH", str(MAPS_PATH / "tram_map_preview.jpg")))
+TRAM_MAP_HD_PATH = Path(os.getenv("TRAM_MAP_HD_PATH", str(MAPS_PATH / "tram_map_hd.jpg")))
+TRAM_MAP_THUMB_PATH = Path(os.getenv("TRAM_MAP_THUMB_PATH", str(MAPS_PATH / "tram_map_thumb.jpg")))
+TROLLEY_MAP_PREVIEW_PATH = Path(os.getenv("TROLLEY_MAP_PREVIEW_PATH", str(MAPS_PATH / "trolley_map_preview.jpg")))
+TROLLEY_MAP_HD_PATH = Path(os.getenv("TROLLEY_MAP_HD_PATH", str(MAPS_PATH / "trolley_map_hd.jpg")))
+TROLLEY_MAP_THUMB_PATH = Path(os.getenv("TROLLEY_MAP_THUMB_PATH", str(MAPS_PATH / "trolley_map_thumb.jpg")))
+
 # ===============================================
 # 6. EASYWAY API НАЛАШТУВАННЯ
 # ===============================================
