@@ -337,6 +337,26 @@ def test_route_maps_handlers_flow_and_offline_hd_persistence(tmp_path: Path, mon
             assert counts["photo_disk"] == 2
 
             # 5. Текстовий інклюзивний перелік (трамваї та тролейбуси)
+            query_text_tram = SimpleNamespace(
+                data="routes_map:text_list:tram",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+                message=SimpleNamespace(text="old", message_id=11, delete=AsyncMock()),
+            )
+            await show_route_maps_text_list(
+                SimpleNamespace(
+                    callback_query=query_text_tram,
+                    effective_chat=SimpleNamespace(id=555),
+                    effective_user=SimpleNamespace(id=555),
+                ),
+                context,
+            )
+            tram_text = query_text_tram.edit_message_text.call_args.kwargs["text"]
+            assert "№ 3" not in tram_text
+            assert "№ 6" not in tram_text
+            assert "№ 26" not in tram_text
+            assert "№ 7" in tram_text
+
             query_text = SimpleNamespace(
                 data="routes_map:text_list:trolley",
                 answer=AsyncMock(),
@@ -355,6 +375,11 @@ def test_route_maps_handlers_flow_and_offline_hd_persistence(tmp_path: Path, mon
             sent_text = query_text.edit_message_text.call_args.kwargs["text"]
             assert "Тролейбусні маршрути" in sent_text
             assert "№ 12" in sent_text
+            assert "блекаут" not in sent_text.lower()
+
+            menu_buttons = [row[0].text for row in query_menu.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard]
+            assert "📋 Текстовий список маршрутів" in menu_buttons
+            assert all("доступність" not in label.lower() for label in menu_buttons)
         finally:
             await engine.dispose()
             clear_runtime_media_cache()

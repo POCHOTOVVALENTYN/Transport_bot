@@ -58,7 +58,7 @@ def build_route_maps_menu_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🚋 Схема трамвайних маршрутів", callback_data="routes_map:preview:tram")],
         [InlineKeyboardButton("🚎 Схема тролейбусних маршрутів", callback_data="routes_map:preview:trolley")],
         [InlineKeyboardButton("📥 Завантажити обидві у високій якості", callback_data="routes_map:hd:both")],
-        [InlineKeyboardButton("📋 Текстовий список маршрутів (доступність)", callback_data="routes_map:text_list:tram")],
+        [InlineKeyboardButton("📋 Текстовий список маршрутів", callback_data="routes_map:text_list:tram")],
         [InlineKeyboardButton("⬅️ Назад", callback_data="main_menu")],
         [InlineKeyboardButton("🏠 Головне меню", callback_data="main_menu")],
     ])
