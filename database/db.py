@@ -7,9 +7,9 @@ import uuid
 import datetime
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
-from sqlalchemy import Column, Integer, String, Float, Text, DateTime, func, Boolean, BigInteger, select, update, Index, UniqueConstraint, text
+from sqlalchemy import Column, Integer, String, Float, Text, DateTime, func, Boolean, BigInteger, select, update, case, Index, UniqueConstraint, text
 from config.settings import DATABASE_URL
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 Base = declarative_base()
 
@@ -81,8 +81,23 @@ async def init_db():
                 except Exception:
                     pass
                 try:
-                    await conn.execute(text("ALTER TABLE rental_orders ADD COLUMN depot_time_approved_at DATETIME"))
+                    await conn.execute(text("ALTER TABLE rental_orders ADD COLUMN depot_time_approved_at TIMESTAMP"))
                     print("✅ Migration: added depot_time_approved_at column to rental_orders")
+                except Exception:
+                    pass
+                try:
+                    await conn.execute(text("ALTER TABLE rental_orders ADD COLUMN safety_accepted_at TIMESTAMP"))
+                    print("✅ Migration: added safety_accepted_at column to rental_orders")
+                except Exception:
+                    pass
+                try:
+                    await conn.execute(text("ALTER TABLE rental_orders ADD COLUMN reminder_sent BOOLEAN DEFAULT FALSE"))
+                    print("✅ Migration: added reminder_sent column to rental_orders")
+                except Exception:
+                    pass
+                try:
+                    await conn.execute(text("ALTER TABLE rental_orders ADD COLUMN reminder_2h_sent BOOLEAN DEFAULT FALSE"))
+                    print("✅ Migration: added reminder_2h_sent column to rental_orders")
                 except Exception:
                     pass
                 try:
@@ -111,7 +126,7 @@ async def init_db():
                 except Exception:
                     pass
                 try:
-                    await conn.execute(text("ALTER TABLE news ADD COLUMN expires_at DATETIME"))
+                    await conn.execute(text("ALTER TABLE news ADD COLUMN expires_at TIMESTAMP"))
                     print("✅ Migration: added expires_at column to news")
                 except Exception:
                     pass
@@ -150,6 +165,10 @@ async def init_db():
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_vacancies_category ON vacancies(category)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_vacancies_is_active ON vacancies(is_active)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_museum_date_capacities_lookup ON museum_date_capacities(excursion_type, excursion_date, is_active)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rental_slots_lookup ON rental_date_slots(rental_date, transport_type, status)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rental_orders_user ON rental_orders(user_id, status)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rental_orders_status ON rental_orders(status)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rental_audit_order ON rental_audit_logs(order_id, created_at)"))
 
                 # Початкове наповнення знайдених документів, якщо таблиця порожня
                 try:
@@ -705,6 +724,7 @@ class RentalOrder(Base):
     staff_topic_messages_json = Column(Text, default="{}")
     safety_accepted_at = Column(DateTime, nullable=True)
     reminder_sent = Column(Boolean, default=False)
+    reminder_2h_sent = Column(Boolean, default=False)
 
 
 class RentalAuditLog(Base):
@@ -898,7 +918,7 @@ class Database:
                         RentalDateSlot.transport_type.in_([norm_type, "ANY"]),
                     )
                 )
-                existing_slot = existing_res.scalar_one_or_none()
+                existing_slot = existing_res.scalars().first()
                 if existing_slot:
                     if existing_slot.status in ("expired",):
                         existing_slot.status = "free"
@@ -947,12 +967,12 @@ class Database:
         transport_type: str,
         order_id: int,
     ) -> bool:
-        """Бронює обраний слот за замовленням, залишаючи інші слоти на цю дату вільними для наступних клієнтів."""
+        """Атомарно бронює обраний слот за замовленням (захист від TOCTOU гонки)."""
         norm_type = (transport_type or "ANY").upper()
         allowed_types = [norm_type, "ANY"] if norm_type != "ANY" else ["TRAM", "TROLLEYBUS", "ANY"]
         async with self.session_factory() as session:
-            res = await session.execute(
-                select(RentalDateSlot)
+            candidate_res = await session.execute(
+                select(RentalDateSlot.id)
                 .where(
                     RentalDateSlot.rental_date == rental_date,
                     RentalDateSlot.slot_time == slot_time,
@@ -960,14 +980,21 @@ class Database:
                     RentalDateSlot.transport_type.in_(allowed_types),
                 )
                 .order_by(RentalDateSlot.id.asc())
+                .limit(1)
             )
-            slot_obj = res.scalars().first()
-            if not slot_obj:
+            slot_id = candidate_res.scalar_one_or_none()
+            if slot_id is None:
                 return False
-            slot_obj.status = "locked"
-            slot_obj.locked_by_order_id = order_id
+            upd_res = await session.execute(
+                update(RentalDateSlot)
+                .where(
+                    RentalDateSlot.id == slot_id,
+                    RentalDateSlot.status == "free",
+                )
+                .values(status="locked", locked_by_order_id=order_id)
+            )
             await session.commit()
-            return True
+            return bool(upd_res.rowcount and upd_res.rowcount == 1)
 
     async def book_rental_slot_by_order(self, order_id: int) -> None:
         """Переводить слот замовлення у статус 'booked' після оплати."""
@@ -1024,105 +1051,117 @@ class Database:
             return True
 
     async def create_rental_order(self, data: dict) -> RentalOrder:
-        """Створює замовлення оренди, присвоює номер договору №XXXX-О та фіксує запис у журналі дій."""
+        """Створює замовлення оренди, присвоює номер договору №XXXX-О (із retry при конкуренції) та фіксує запис у журналі дій."""
         now_dt = datetime.datetime.now()
         date_str = now_dt.strftime("%Y%m%d")
-        short_uuid = str(uuid.uuid4())[:4].upper()
-        order_uid = f"RNT-{date_str}-{short_uuid}"
 
-        async with self.session_factory() as session:
-            year_prefix = f"{now_dt.year}-"
-            existing_nums_res = await session.execute(
-                select(RentalOrder.contract_number).where(
-                    RentalOrder.contract_number.like(f"{year_prefix}%")
-                )
-            )
-            max_seq = 0
-            for (cnum,) in existing_nums_res.all():
-                if not cnum:
-                    continue
-                parts = str(cnum).split("-")
-                if len(parts) >= 2 and parts[1].isdigit():
-                    max_seq = max(max_seq, int(parts[1]))
-            seq_num = max_seq + 1
-            contract_number = data.get("contract_number") or f"{now_dt.year}-{seq_num:04d}-О"
+        via_loops = data.get("via_loops", [])
+        extra_services = data.get("extra_services", [])
+        signing_scenario = data.get("signing_scenario", "kep")
+        rental_time_slot = data.get("rental_time_slot")
+        initial_status = data.get("status") or (
+            "awaiting_signature" if rental_time_slot else "pending_slots"
+        )
 
-            via_loops = data.get("via_loops", [])
-            extra_services = data.get("extra_services", [])
-            signing_scenario = data.get("signing_scenario", "kep")
-            rental_time_slot = data.get("rental_time_slot")
+        # Уніфікований термін бронювання 36 годин; у статусі pending_depot_time слот ще НЕ блокується
+        lock_hours = 36
+        if data.get("slot_lock_expires_at") is not None:
+            slot_lock_expires_at = data.get("slot_lock_expires_at")
+        elif initial_status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice"):
+            slot_lock_expires_at = None
+        else:
+            slot_lock_expires_at = (now_dt + datetime.timedelta(hours=lock_hours)) if rental_time_slot else None
 
-            lock_hours = 36 if signing_scenario == "paper" else 24
-            slot_lock_expires_at = (
-                data.get("slot_lock_expires_at")
-                or (now_dt + datetime.timedelta(hours=lock_hours) if rental_time_slot else None)
-            )
-            initial_status = data.get("status") or (
-                "awaiting_signature" if rental_time_slot else "pending_slots"
-            )
+        order: RentalOrder | None = None
+        for attempt in range(6):
+            short_uuid = str(uuid.uuid4())[:4].upper()
+            order_uid = f"RNT-{date_str}-{short_uuid}"
+            try:
+                async with self.session_factory() as session:
+                    year_prefix = f"{now_dt.year}-"
+                    existing_nums_res = await session.execute(
+                        select(RentalOrder.contract_number).where(
+                            RentalOrder.contract_number.like(f"{year_prefix}%")
+                        )
+                    )
+                    max_seq = 0
+                    for (cnum,) in existing_nums_res.all():
+                        if not cnum:
+                            continue
+                        parts = str(cnum).split("-")
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            max_seq = max(max_seq, int(parts[1]))
+                    seq_num = max_seq + 1 + attempt
+                    contract_number = data.get("contract_number") or f"{now_dt.year}-{seq_num:04d}-О"
 
-            order = RentalOrder(
-                order_uid=order_uid,
-                contract_number=contract_number,
-                user_id=int(data["user_id"]),
-                user_full_name=str(data.get("user_full_name", "Клієнт")),
-                user_phone=str(data.get("user_phone", "")),
-                user_email=data.get("user_email"),
-                user_tax_id=data.get("user_tax_id"),
-                customer_type=str(data.get("customer_type", "individual")),
-                company_name=data.get("company_name"),
-                user_passport=data.get("user_passport"),
-                user_address=data.get("user_address"),
-                signer_name=data.get("signer_name"),
-                foundation_doc=data.get("foundation_doc"),
-                transport_type=str(data.get("transport_type", "TRAM")),
-                wagon_type=str(data.get("wagon_type", "Ретро-трамвай МТВ-82")),
-                depot_code=str(data.get("depot_code", "ВРМ")),
-                route_mode=str(data.get("route_mode", "custom")),
-                preset_name=data.get("preset_name"),
-                pickup_stop=str(data["pickup_stop"]),
-                via_loops_json=json.dumps(via_loops, ensure_ascii=False) if isinstance(via_loops, list) else str(via_loops),
-                dropoff_stop=str(data["dropoff_stop"]),
-                wait_minutes=int(data.get("wait_minutes", 0)),
-                extra_services_json=json.dumps(extra_services, ensure_ascii=False) if isinstance(extra_services, list) else str(extra_services),
-                distance_pull_out_km=float(data.get("distance_pull_out_km", 0.0)),
-                distance_route_km=float(data.get("distance_route_km", 0.0)),
-                distance_pull_in_km=float(data.get("distance_pull_in_km", 0.0)),
-                total_distance_km=float(data.get("total_distance_km", 0.0)),
-                duration_pull_out_min=int(data.get("duration_pull_out_min", 0)),
-                duration_route_min=int(data.get("duration_route_min", 0)),
-                duration_pull_in_min=int(data.get("duration_pull_in_min", 0)),
-                total_duration_min=int(data.get("total_duration_min", 0)),
-                km_price_uah=float(data.get("km_price_uah", 0.0)),
-                wait_price_uah=float(data.get("wait_price_uah", 0.0)),
-                extras_price_uah=float(data.get("extras_price_uah", 0.0)),
-                total_price_uah=float(data.get("total_price_uah", 0.0)),
-                signing_scenario=signing_scenario,
-                rental_date=str(data["rental_date"]),
-                rental_time_slot=rental_time_slot,
-                slot_lock_expires_at=slot_lock_expires_at,
-                status=initial_status,
-                safety_accepted_at=now_dt if data.get("safety_accepted", True) else None,
-            )
-            session.add(order)
-            await session.flush()
+                    order = RentalOrder(
+                        order_uid=order_uid,
+                        contract_number=contract_number,
+                        user_id=int(data["user_id"]),
+                        user_full_name=str(data.get("user_full_name", "Клієнт")),
+                        user_phone=str(data.get("user_phone", "")),
+                        user_email=data.get("user_email"),
+                        user_tax_id=data.get("user_tax_id"),
+                        customer_type=str(data.get("customer_type", "individual")),
+                        company_name=data.get("company_name"),
+                        user_passport=data.get("user_passport"),
+                        user_address=data.get("user_address"),
+                        signer_name=data.get("signer_name"),
+                        foundation_doc=data.get("foundation_doc"),
+                        transport_type=str(data.get("transport_type", "TRAM")),
+                        wagon_type=str(data.get("wagon_type", "Ретро-трамвай МТВ-82")),
+                        depot_code=str(data.get("depot_code", "ВРМ")),
+                        route_mode=str(data.get("route_mode", "custom")),
+                        preset_name=data.get("preset_name"),
+                        pickup_stop=str(data["pickup_stop"]),
+                        via_loops_json=json.dumps(via_loops, ensure_ascii=False) if isinstance(via_loops, list) else str(via_loops),
+                        dropoff_stop=str(data["dropoff_stop"]),
+                        wait_minutes=int(data.get("wait_minutes", 0)),
+                        extra_services_json=json.dumps(extra_services, ensure_ascii=False) if isinstance(extra_services, list) else str(extra_services),
+                        distance_pull_out_km=float(data.get("distance_pull_out_km", 0.0)),
+                        distance_route_km=float(data.get("distance_route_km", 0.0)),
+                        distance_pull_in_km=float(data.get("distance_pull_in_km", 0.0)),
+                        total_distance_km=float(data.get("total_distance_km", 0.0)),
+                        duration_pull_out_min=int(data.get("duration_pull_out_min", 0)),
+                        duration_route_min=int(data.get("duration_route_min", 0)),
+                        duration_pull_in_min=int(data.get("duration_pull_in_min", 0)),
+                        total_duration_min=int(data.get("total_duration_min", 0)),
+                        km_price_uah=float(data.get("km_price_uah", 0.0)),
+                        wait_price_uah=float(data.get("wait_price_uah", 0.0)),
+                        extras_price_uah=float(data.get("extras_price_uah", 0.0)),
+                        total_price_uah=float(data.get("total_price_uah", 0.0)),
+                        signing_scenario=signing_scenario,
+                        rental_date=str(data["rental_date"]),
+                        rental_time_slot=rental_time_slot,
+                        slot_lock_expires_at=slot_lock_expires_at,
+                        status=initial_status,
+                        safety_accepted_at=now_dt if data.get("safety_accepted", True) else None,
+                    )
+                    session.add(order)
+                    await session.flush()
 
-            audit = RentalAuditLog(
-                order_id=order.id,
-                actor_id=int(data["user_id"]),
-                actor_name=str(data.get("user_full_name", "Клієнт")),
-                actor_role="Клієнт",
-                action="CREATED",
-                details=(
-                    f"Створено замовлення {contract_number} ({order.wagon_type}, "
-                    f"дата {order.rental_date}, слот {order.rental_time_slot or 'очікує Службу руху'})"
-                ),
-            )
-            session.add(audit)
-            await session.commit()
-            await session.refresh(order)
+                    audit = RentalAuditLog(
+                        order_id=order.id,
+                        actor_id=int(data["user_id"]),
+                        actor_name=str(data.get("user_full_name", "Клієнт")),
+                        actor_role="Клієнт",
+                        action="CREATED",
+                        details=(
+                            f"Створено замовлення {contract_number} ({order.wagon_type}, "
+                            f"дата {order.rental_date}, слот {order.rental_time_slot or 'очікує Депо КП «ОМЕТ»'})"
+                        ),
+                    )
+                    session.add(audit)
+                    await session.commit()
+                    break
+            except IntegrityError:
+                if data.get("contract_number") or attempt == 5:
+                    raise
+                await asyncio.sleep(0.03 * (attempt + 1))
 
-        if rental_time_slot:
+        assert order is not None
+        # Блокуємо слот лише якщо замовлення одразу перейшло до етапу після погодження часу
+        if rental_time_slot and initial_status not in ("pending_depot_time", "pending_slots", "awaiting_slot_choice"):
             await self.lock_rental_slot(
                 rental_date=order.rental_date,
                 slot_time=rental_time_slot,
@@ -1130,6 +1169,172 @@ class Database:
                 order_id=order.id,
             )
         return order
+
+    async def has_overlapping_active_order(
+        self,
+        wagon_type: str,
+        rental_date: str,
+        rental_time_slot: str,
+        exclude_order_id: int | None = None,
+    ) -> RentalOrder | None:
+        """Перевіряє, чи інше активне/погоджене замовлення вже займає той самий вагон на цю дату й час."""
+        if not rental_date or not rental_time_slot:
+            return None
+        active_approved_statuses = (
+            "awaiting_signature",
+            "signed_uploaded",
+            "legal_approved",
+            "payment_confirmed_awaiting_legal",
+            "paid_confirmed",
+            "vehicle_assigned",
+            "revision_requested",
+        )
+        async with self.session_factory() as session:
+            stmt = select(RentalOrder).where(
+                RentalOrder.rental_date == rental_date,
+                RentalOrder.rental_time_slot == rental_time_slot,
+                RentalOrder.wagon_type == wagon_type,
+                RentalOrder.status.in_(active_approved_statuses),
+            )
+            if exclude_order_id is not None:
+                stmt = stmt.where(RentalOrder.id != exclude_order_id)
+            res = await session.execute(stmt.limit(1))
+            return res.scalars().first()
+
+    async def claim_rental_order_slot_choice(
+        self,
+        order_id: int,
+        chosen_slot: str,
+        slot_lock_expires_at: datetime.datetime,
+        extra_updates: dict | None = None,
+    ) -> RentalOrder | None:
+        """Атомарно переводить замовлення з 'awaiting_slot_choice' у 'awaiting_signature' (захист від подвійного кліку)."""
+        values_to_set = {
+            "rental_time_slot": chosen_slot,
+            "status": "awaiting_signature",
+            "depot_time_approved_by": "Депо КП «ОМЕТ» (вибір клієнта)",
+            "depot_time_approved_at": datetime.datetime.now(),
+            "slot_lock_expires_at": slot_lock_expires_at,
+            "updated_at": datetime.datetime.now(),
+        }
+        if extra_updates:
+            values_to_set.update(extra_updates)
+        async with self.session_factory() as session:
+            upd_res = await session.execute(
+                update(RentalOrder)
+                .where(
+                    RentalOrder.id == order_id,
+                    RentalOrder.status == "awaiting_slot_choice",
+                )
+                .values(**values_to_set)
+            )
+            await session.commit()
+            if not upd_res.rowcount or upd_res.rowcount != 1:
+                return None
+            res = await session.execute(select(RentalOrder).where(RentalOrder.id == order_id))
+            return res.scalar_one_or_none()
+
+    async def approve_rental_department(
+        self,
+        order_id: int,
+        department: str,
+        actor_name: str,
+        extra_updates: dict | None = None,
+    ) -> tuple[RentalOrder | None, bool]:
+        """
+        Атомарно фіксує погодження Юрвідділу (department='legal') або Бухгалтерії (department='accounting')
+        в одній транзакції БД. Повертає (updated_order, became_activated), де became_activated=True
+        лише у тієї транзакції, яка вперше перевела замовлення у статус 'paid_confirmed'.
+        """
+        now_dt = datetime.datetime.now()
+        async with self.session_factory() as session:
+            res_before = await session.execute(select(RentalOrder).where(RentalOrder.id == order_id))
+            order_before = res_before.scalar_one_or_none()
+            if not order_before:
+                return None, False
+            if order_before.status in ("cancelled", "expired_36h", "completed"):
+                return order_before, False
+
+            was_already_both = bool(order_before.legal_approved_by and order_before.accounting_approved_by)
+            was_already_dispatched = order_before.status in ("vehicle_assigned", "completed")
+
+            values: dict = {"updated_at": now_dt}
+            if extra_updates:
+                values.update(extra_updates)
+
+            if department == "legal":
+                values["legal_approved_by"] = actor_name
+                values["legal_approved_at"] = now_dt
+                if not was_already_dispatched:
+                    values["status"] = case(
+                        (RentalOrder.accounting_approved_by.isnot(None), "paid_confirmed"),
+                        else_="legal_approved",
+                    )
+            elif department == "accounting":
+                values["accounting_approved_by"] = actor_name
+                values["accounting_approved_at"] = now_dt
+                if not was_already_dispatched:
+                    values["status"] = case(
+                        (RentalOrder.legal_approved_by.isnot(None), "paid_confirmed"),
+                        else_="payment_confirmed_awaiting_legal",
+                    )
+            else:
+                raise ValueError(f"Unknown department: {department}")
+
+            upd_res = await session.execute(
+                update(RentalOrder)
+                .where(
+                    RentalOrder.id == order_id,
+                    RentalOrder.status.notin_(("cancelled", "expired_36h", "completed")),
+                )
+                .values(**values)
+                .returning(RentalOrder.status)
+            )
+            ret_status = upd_res.scalar_one_or_none()
+            await session.commit()
+            session.expire_all()
+
+            res_after = await session.execute(select(RentalOrder).where(RentalOrder.id == order_id))
+            order_after = res_after.scalar_one_or_none()
+            if not order_after:
+                return None, False
+
+            became_activated = (not was_already_both) and (ret_status == "paid_confirmed")
+            return order_after, became_activated
+
+    async def get_orders_due_for_pre_trip_reminders(
+        self,
+        now_dt: datetime.datetime | None = None,
+    ) -> tuple[list[RentalOrder], list[RentalOrder]]:
+        """Повертає (due_24h, due_2h) серед підтверджених рейсів ('vehicle_assigned'), яким час надіслати нагадування."""
+        check_dt = now_dt or datetime.datetime.now()
+        due_24h: list[RentalOrder] = []
+        due_2h: list[RentalOrder] = []
+        async with self.session_factory() as session:
+            res = await session.execute(
+                select(RentalOrder).where(
+                    RentalOrder.status == "vehicle_assigned",
+                    RentalOrder.rental_date.isnot(None),
+                    RentalOrder.rental_time_slot.isnot(None),
+                )
+            )
+            orders = list(res.scalars().all())
+            for order in orders:
+                try:
+                    trip_dt = datetime.datetime.strptime(
+                        f"{order.rental_date.strip()} {order.rental_time_slot.strip()}",
+                        "%d.%m.%Y %H:%M",
+                    )
+                except Exception:
+                    continue
+                hours_until = (trip_dt - check_dt).total_seconds() / 3600.0
+                if hours_until <= 0:
+                    continue
+                if not order.reminder_sent and 2.5 < hours_until <= 24.5:
+                    due_24h.append(order)
+                elif not getattr(order, "reminder_2h_sent", False) and 0.15 < hours_until <= 2.5:
+                    due_2h.append(order)
+        return due_24h, due_2h
 
     async def get_rental_order(self, order_id: int) -> RentalOrder | None:
         async with self.session_factory() as session:
@@ -1285,7 +1490,7 @@ class Database:
 
     async def get_rental_period_analytics(self, days: int = 7) -> dict:
         """Розраховує агреговані аналітичні показники роботи модуля оренди за вказаний період (тиждень / місяць)."""
-        cutoff = datetime.datetime.now() - datetime.timedelta(days=days)
+        cutoff = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(days=days)
         async with self.session_factory() as session:
             res = await session.execute(
                 select(RentalOrder).where(RentalOrder.created_at >= cutoff)
@@ -1295,13 +1500,20 @@ class Database:
             completed_orders = sum(1 for o in orders if o.status == "completed")
             cancelled_orders = sum(1 for o in orders if o.status in ("cancelled", "expired_36h"))
             active_orders = total_orders - completed_orders - cancelled_orders
-            total_revenue_uah = sum(
-                float(o.total_price_uah or 0.0)
-                for o in orders
-                if o.status in ("completed", "paid_confirmed", "vehicle_assigned")
+            total_revenue_uah = round(
+                sum(
+                    float(o.total_price_uah or 0.0)
+                    for o in orders
+                    if o.status not in ("cancelled", "expired_36h")
+                    and (
+                        o.status in ("completed", "paid_confirmed", "vehicle_assigned", "payment_confirmed_awaiting_legal")
+                        or bool(o.accounting_approved_by)
+                    )
+                ),
+                2,
             )
-            vat_uah = round(total_revenue_uah / 6.0, 2)
-            without_vat_uah = round(total_revenue_uah - vat_uah, 2)
+            without_vat_uah = round(total_revenue_uah / 1.20, 2)
+            vat_uah = round(total_revenue_uah - without_vat_uah, 2)
             total_km = sum(
                 float(o.total_distance_km or 0.0)
                 for o in orders

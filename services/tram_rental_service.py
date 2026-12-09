@@ -21,7 +21,8 @@ import re
 import sqlite3
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from fpdf import FPDF
-from fpdf.enums import XPos, YPos
+from fpdf.enums import Align, XPos, YPos
+from fpdf.fonts import FontFace
 from pydantic import BaseModel, Field, model_validator
 
 from config.settings import BASE_DIR
@@ -105,7 +106,13 @@ STOP_ALIASES: Dict[str, str] = {
     "слобідка": "Слобідський ринок",
     "рачкова": "вул. Рачкова",
     "іцхака рабіна": "вул. Іцхака Рабіна",
-    "вул. іцкаха рабіна": "вул. Іцхака Рабіна",
+    "вул. іцхака рабіна": "вул. Іцхака Рабіна",
+    "і. рабіна": "вул. Іцхака Рабіна",
+    "вул. і. рабіна": "вул. Іцхака Рабіна",
+    "рабіна": "вул. Іцхака Рабіна",
+    "переправа": "Рибний порт",
+    "поромна переправа": "Рибний порт",
+    "рибний порт": "Рибний порт",
     "411 батарея": "Меморіал 411-ї батареї",
     "411-а батарея": "Меморіал 411-ї батареї",
     "меморіал 411 батареї": "Меморіал 411-ї батареї",
@@ -597,6 +604,7 @@ class RentalCalculationOutput(BaseModel):
     transport_type: TransportType = "TRAM"
     wagon_type: WagonType
     depot_base: DepotBase
+    departure_time: Optional[str] = None
     time_profile: str = "FULL_DAY_MEDIAN"
     phase_1_dispatch: RoutePhaseSummary
     phase_2_rental: RoutePhaseSummary
@@ -716,9 +724,41 @@ class _WialonTransitNetwork:
                     gps_m = _haversine_distance_m(u_p["lat"], u_p["lon"], v_p["lat"], v_p["lon"])
                     if gps_m > MAX_VALID_TURN_DISTANCE_M:
                         continue
+            else:
+                dist_m = float(e.get("distance_m") or 0.0)
+                if dist_m >= 50.0:
+                    max_sec = max(45.0, (dist_m / 1000.0) / 6.0 * 3600.0)
+                    min_sec = max(12.0, (dist_m / 1000.0) / 35.0 * 3600.0)
+                    raw_sec = float(e.get("dep_to_dep_sec", 65.0))
+                    if raw_sec > max_sec or raw_sec < min_sec:
+                        e = dict(e)
+                        e["dep_to_dep_sec"] = round(min(max(raw_sec, min_sec), max_sec), 1)
+                        if isinstance(e.get("profiles"), dict):
+                            clamped_profs = {}
+                            for pk, pv in e["profiles"].items():
+                                if isinstance(pv, dict) and "dep_to_dep_sec" in pv:
+                                    p_sec = float(pv["dep_to_dep_sec"])
+                                    clamped_profs[pk] = {
+                                        **pv,
+                                        "dep_to_dep_sec": round(min(max(p_sec, min_sec), max_sec), 1),
+                                    }
+                                else:
+                                    clamped_profs[pk] = pv
+                            e["profiles"] = clamped_profs
             self.adj[vt][str(e["from_stop_id"])].append(e)
 
         for z in payload.get("depot_zero_runs", []):
+            dur_min = float(z.get("duration_min") or 0.0)
+            dist_km = float(z.get("distance_km") or 0.0)
+            pts_list = z.get("points") or []
+            has_impossible_offset = any(
+                float(pt.get("offset_min") or 0.0) > dur_min + 0.5
+                for pt in pts_list
+                if isinstance(pt, dict)
+            )
+            implied_kmh = (dist_km / (dur_min / 60.0)) if dur_min > 0 else 0.0
+            if has_impossible_offset or (dist_km > 0.6 and implied_kmh < 6.5):
+                continue
             t_key = z.get("terminal_key") or _canonical_stop_key(z["terminal_name"])
             self.zero_runs[(z["depot_code"], z["kind"], t_key)].append(z)
 
@@ -963,10 +1003,21 @@ class _WialonTransitNetwork:
                         total_min = int(omet_norm["workday_min"])
                     source_tag = "OMET_NORMATIVE"
 
+                # Collapse A -> B -> A same-canonical-stop ping-pong artifacts (e.g. Болтенка -> Високий -> Болтенка)
+                cleaned_names: List[str] = []
+                for nm in names_path:
+                    ck = _canonical_stop_key(nm)
+                    if len(cleaned_names) >= 2 and _canonical_stop_key(cleaned_names[-2]) == ck:
+                        cleaned_names.pop()
+                        continue
+                    if cleaned_names and _canonical_stop_key(cleaned_names[-1]) == ck:
+                        continue
+                    cleaned_names.append(nm)
+
                 return {
                     "distance_km": total_km,
                     "duration_minutes": total_min,
-                    "path": names_path,
+                    "path": cleaned_names,
                     "step_edges": edge_steps,
                     "source": source_tag,
                 }
@@ -1281,7 +1332,7 @@ TRAM_DISTRICTS: Dict[str, List[str]] = {
         "вул. Старопортофранківська",
         "вул. Дегтярна",
         "вул. Тираспольська",
-        "вул. Мечникова",
+        "пров. Високий",
     ],
     "🌊 Люстдорфська дорога & Таїрова": [
         "1-а станція Люстдорфської дороги",
@@ -1770,15 +1821,25 @@ def calculate_tram_rental_trip(calc_input: RentalCalculationInput) -> RentalCalc
     rental_km = 0.0
     rental_motion = 0
     combined_path: List[str] = []
+    leg_sources: List[str] = []
 
     for i_leg in range(len(waypoints) - 1):
         leg = _route_leg(waypoints[i_leg], waypoints[i_leg + 1])
         rental_km = round(rental_km + leg["distance_km"], 2)
         rental_motion += leg["duration_minutes"]
+        leg_sources.append(str(leg.get("source") or "OMET_GRAPH"))
         if i_leg == 0:
             combined_path.extend(leg["path"])
         else:
             combined_path.extend(leg["path"][1:])
+
+    unique_sources = set(leg_sources)
+    if not unique_sources:
+        phase_2_source = "OMET_GRAPH"
+    elif len(unique_sources) == 1:
+        phase_2_source = next(iter(unique_sources))
+    else:
+        phase_2_source = "MIXED"
 
     if calc_input.total_wait_minutes is not None:
         total_wait_min = max(0, calc_input.total_wait_minutes)
@@ -1808,7 +1869,7 @@ def calculate_tram_rental_trip(calc_input: RentalCalculationInput) -> RentalCalc
         total_phase_minutes=rental_motion + total_wait_min,
         stops_path=combined_path,
         detailed_stops=phase_2_detailed,
-        data_source="OMET_NORMATIVE",
+        data_source=phase_2_source,
     )
 
     # 6. Phase 3: Return to original depot base (нульовий заїзд)
@@ -1852,6 +1913,7 @@ def calculate_tram_rental_trip(calc_input: RentalCalculationInput) -> RentalCalc
         transport_type=resolved_vt,
         wagon_type=calc_input.wagon_type,
         depot_base=resolved_base,
+        departure_time=calc_input.departure_time,
         time_profile=profile_label,
         phase_1_dispatch=phase_1,
         phase_2_rental=phase_2,
@@ -1864,19 +1926,48 @@ def calculate_tram_rental_trip(calc_input: RentalCalculationInput) -> RentalCalc
     )
 
 
+def _parse_hhmm_to_minutes(time_str: Optional[str]) -> Optional[int]:
+    """Parse 'HH:MM' into minutes since 00:00, or return None if absent/invalid."""
+    if not time_str:
+        return None
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(time_str))
+    if not m:
+        return None
+    hh = int(m.group(1))
+    mm = int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def _format_clock_hhmm(minutes_from_midnight: int, show_next_day: bool = True) -> str:
+    """Format minutes since midnight as HH:MM with (+1 доба) badge when crossing 24:00."""
+    day_offset = minutes_from_midnight // 1440
+    wrapped = minutes_from_midnight % 1440
+    hh = wrapped // 60
+    mm = wrapped % 60
+    clock = f"{hh:02d}:{mm:02d}"
+    if show_next_day and day_offset > 0:
+        return f"{clock} (+{day_offset} доба)"
+    return clock
+
+
 def generate_rental_route_sheet_pdf(
     calc_output: RentalCalculationOutput,
     output_pdf_path: Optional[str] = None,
     wagon_title: Optional[str] = None,
 ) -> str:
-    """Generate official Route Sheet PDF for КП «Одесміськелектротранс» Служба руху."""
+    """Generate official Route Sheet PDF for КП «Одесміськелектротранс»."""
     os.makedirs(ROUTE_SHEETS_DIR, exist_ok=True)
-    target_path = output_pdf_path or str(ROUTE_SHEETS_DIR / f"{calc_output.order_id}_route_sheet.pdf")
+    safe_oid = re.sub(r"[^0-9A-Za-zА-Яа-яІіЇїЄєҐґ_-]+", "_", str(calc_output.order_id or "route")).strip("_") or "route"
+    target_path = output_pdf_path or str(ROUTE_SHEETS_DIR / f"{safe_oid}_route_sheet.pdf")
 
     regular_font_path = str(FONTS_DIR / "DejaVuSans.ttf")
     bold_font_path = str(FONTS_DIR / "DejaVuSans-Bold.ttf")
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_left_margin(10)
+    pdf.set_right_margin(10)
     pdf.set_auto_page_break(auto=True, margin=12)
     pdf.add_page()
 
@@ -1888,7 +1979,7 @@ def generate_rental_route_sheet_pdf(
     pdf.cell(0, 7, "КП «ОДЕСМІСЬКЕЛЕКТРОТРАНС»", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
     pdf.set_font("DejaVu", "B", 10)
     sheet_kind = "ТРОЛЕЙБУСА" if calc_output.transport_type == "TROLLEYBUS" else "ТРАМВАЯ"
-    pdf.cell(0, 5, f"СЛУЖБА РУХУ — МАРШРУТНИЙ ЛИСТ ОРЕНДИ {sheet_kind}", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
+    pdf.cell(0, 5, f"ДЕПО КП «ОМЕТ» — МАРШРУТНИЙ ЛИСТ ОРЕНДИ {sheet_kind}", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
     pdf.ln(2)
 
     # Meta Info
@@ -1897,7 +1988,7 @@ def generate_rental_route_sheet_pdf(
     pdf.ln(2)
 
     pdf.set_font("DejaVu", "", 9)
-    pdf.cell(95, 5, f"Номер замовлення: {calc_output.order_id}")
+    pdf.cell(95, 5, f"Номер договору / замовлення: {calc_output.order_id}")
     pdf.cell(95, 5, f"Дата формування: {calc_output.calculation_timestamp}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     if wagon_title:
@@ -1912,94 +2003,186 @@ def generate_rental_route_sheet_pdf(
         wagon_label = "Стандартний (Tatra / Odissey)"
     pdf.cell(95, 5, f"Рухомий склад: {wagon_label}")
     pdf.cell(95, 5, f"База приписки (депо): {calc_output.depot_base} ({calc_output.time_profile})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.ln(3)
 
-    # Summary table header
-    pdf.set_fill_color(230, 235, 245)
-    pdf.set_font("DejaVu", "B", 9)
-    pdf.cell(35, 7, "Фаза рейсу", border=1, fill=True)
-    pdf.cell(80, 7, "Ділянка маршруту", border=1, fill=True)
-    pdf.cell(25, 7, "Відстань", border=1, fill=True, align="C")
-    pdf.cell(25, 7, "Рух (хв)", border=1, fill=True, align="C")
-    pdf.cell(25, 7, "Стоянка", border=1, fill=True, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    # Phase 1
-    pdf.set_font("DejaVu", "", 8)
     p1 = calc_output.phase_1_dispatch
-    p1_route = f"{p1.from_stop} -> {p1.to_stop}"
-    pdf.cell(35, 6, "1. Подача з депо", border=1)
-    pdf.cell(80, 6, p1_route[:42], border=1)
-    pdf.cell(25, 6, f"{p1.distance_km:.2f} км", border=1, align="C")
-    pdf.cell(25, 6, f"{p1.motion_minutes} хв", border=1, align="C")
-    pdf.cell(25, 6, "0 хв", border=1, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    # Phase 2
     p2 = calc_output.phase_2_rental
-    p2_route = f"{p2.from_stop} -> [{p2.via_loop}] -> {p2.to_stop}" if p2.via_loop else f"{p2.from_stop} -> {p2.to_stop}"
-    pdf.cell(35, 6, "2. Орендний рейс", border=1)
-    pdf.cell(80, 6, p2_route[:42], border=1)
-    pdf.cell(25, 6, f"{p2.distance_km:.2f} км", border=1, align="C")
-    pdf.cell(25, 6, f"{p2.motion_minutes} хв", border=1, align="C")
-    pdf.cell(25, 6, f"{p2.wait_minutes} хв", border=1, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    # Phase 3
     p3 = calc_output.phase_3_return
-    p3_route = f"{p3.from_stop} -> {p3.to_stop}"
-    pdf.cell(35, 6, "3. Повернення в депо", border=1)
-    pdf.cell(80, 6, p3_route[:42], border=1)
-    pdf.cell(25, 6, f"{p3.distance_km:.2f} км", border=1, align="C")
-    pdf.cell(25, 6, f"{p3.motion_minutes} хв", border=1, align="C")
-    pdf.cell(25, 6, "0 хв", border=1, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    # Total row
-    pdf.set_fill_color(240, 240, 240)
-    pdf.set_font("DejaVu", "B", 9)
-    pdf.cell(115, 7, "РАЗОМ ДО ОПЛАТИ (100% КІЛОМЕТРАЖУ):", border=1, fill=True)
-    pdf.cell(25, 7, f"{calc_output.total_billable_km:.2f} км", border=1, fill=True, align="C")
-    pdf.cell(25, 7, f"{calc_output.total_motion_minutes} хв", border=1, fill=True, align="C")
-    pdf.cell(25, 7, f"{calc_output.total_wait_minutes} хв", border=1, fill=True, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pickup_min = _parse_hhmm_to_minutes(calc_output.departure_time)
+    if pickup_min is not None:
+        pullout_min = pickup_min - p1.motion_minutes
+        dropoff_min = pickup_min + p2.motion_minutes + p2.wait_minutes
+        return_min = dropoff_min + p3.motion_minutes
+        sched_line = (
+            f"Графік руху: виїзд із депо {_format_clock_hhmm(pullout_min, show_next_day=False)} | "
+            f"подача пасажирам {_format_clock_hhmm(pickup_min)} | "
+            f"висадка {_format_clock_hhmm(dropoff_min)} | "
+            f"заїзд у депо {_format_clock_hhmm(return_min)}"
+        )
+        pdf.set_font("DejaVu", "B", 8.5)
+        pdf.multi_cell(0, 4.8, sched_line, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.ln(2)
+
+    # Summary table via fpdf2 pdf.table() (auto-wrapping, zero truncation)
+    p1_route = f"{p1.from_stop} -> {p1.to_stop}"
+    p2_route = f"{p2.from_stop} -> [{p2.via_loop}] -> {p2.to_stop}" if p2.via_loop else f"{p2.from_stop} -> {p2.to_stop}"
+    p3_route = f"{p3.from_stop} -> {p3.to_stop}"
+
+    header_style = FontFace(emphasis="BOLD", fill_color=(230, 235, 245), size_pt=8.5)
+    total_style = FontFace(emphasis="BOLD", fill_color=(240, 240, 240), size_pt=8.5)
+    pdf.set_font("DejaVu", "", 8)
+    pdf.set_draw_color(120, 120, 120)
+
+    if pickup_min is not None:
+        pullout_min = pickup_min - p1.motion_minutes
+        dropoff_min = pickup_min + p2.motion_minutes + p2.wait_minutes
+        return_min = dropoff_min + p3.motion_minutes
+        p1_clock = f"{_format_clock_hhmm(pullout_min, show_next_day=False)}–{_format_clock_hhmm(pickup_min, show_next_day=False)}"
+        p2_clock = f"{_format_clock_hhmm(pickup_min, show_next_day=False)}–{_format_clock_hhmm(dropoff_min)}"
+        p3_clock = f"{_format_clock_hhmm(dropoff_min, show_next_day=False)}–{_format_clock_hhmm(return_min)}"
+        with pdf.table(
+            col_widths=(31, 66, 28, 22, 22, 21),
+            text_align=(Align.L, Align.L, Align.C, Align.C, Align.C, Align.C),
+            headings_style=header_style,
+            line_height=5,
+            padding=1.5,
+        ) as table:
+            hdr = table.row()
+            for col_title in ("Фаза рейсу", "Ділянка маршруту", "Час (графік)", "Відстань", "Рух (хв)", "Стоянка"):
+                hdr.cell(col_title)
+            for r_vals in (
+                ("1. Подача з депо", p1_route, p1_clock, f"{p1.distance_km:.2f} км", f"{p1.motion_minutes} хв", "0 хв"),
+                ("2. Орендний рейс", p2_route, p2_clock, f"{p2.distance_km:.2f} км", f"{p2.motion_minutes} хв", f"{p2.wait_minutes} хв"),
+                ("3. Повернення в депо", p3_route, p3_clock, f"{p3.distance_km:.2f} км", f"{p3.motion_minutes} хв", "0 хв"),
+            ):
+                row = table.row()
+                for val in r_vals:
+                    row.cell(val)
+            tot_row = table.row(style=total_style)
+            tot_row.cell("РАЗОМ ДО ОПЛАТИ (100% КІЛОМЕТРАЖУ):", colspan=3, align=Align.L)
+            tot_row.cell(f"{calc_output.total_billable_km:.2f} км")
+            tot_row.cell(f"{calc_output.total_motion_minutes} хв")
+            tot_row.cell(f"{calc_output.total_wait_minutes} хв")
+    else:
+        with pdf.table(
+            col_widths=(35, 80, 25, 25, 25),
+            text_align=(Align.L, Align.L, Align.C, Align.C, Align.C),
+            headings_style=header_style,
+            line_height=5,
+            padding=1.5,
+        ) as table:
+            hdr = table.row()
+            for col_title in ("Фаза рейсу", "Ділянка маршруту", "Відстань", "Рух (хв)", "Стоянка"):
+                hdr.cell(col_title)
+            for r_vals in (
+                ("1. Подача з депо", p1_route, f"{p1.distance_km:.2f} км", f"{p1.motion_minutes} хв", "0 хв"),
+                ("2. Орендний рейс", p2_route, f"{p2.distance_km:.2f} км", f"{p2.motion_minutes} хв", f"{p2.wait_minutes} хв"),
+                ("3. Повернення в депо", p3_route, f"{p3.distance_km:.2f} км", f"{p3.motion_minutes} хв", "0 хв"),
+            ):
+                row = table.row()
+                for val in r_vals:
+                    row.cell(val)
+            tot_row = table.row(style=total_style)
+            tot_row.cell("РАЗОМ ДО ОПЛАТИ (100% КІЛОМЕТРАЖУ):", colspan=2, align=Align.L)
+            tot_row.cell(f"{calc_output.total_billable_km:.2f} км")
+            tot_row.cell(f"{calc_output.total_motion_minutes} хв")
+            tot_row.cell(f"{calc_output.total_wait_minutes} хв")
     pdf.ln(3)
 
     # Grand total box
+    box_y = pdf.get_y()
+    has_min_floor = calc_output.total_duration_minutes < 60
+    box_h = 17 if has_min_floor else 13
     pdf.set_fill_color(245, 248, 255)
     pdf.set_draw_color(50, 100, 200)
-    pdf.rect(10, pdf.get_y(), 190, 13, "DF")
-    pdf.set_xy(12, pdf.get_y() + 2)
+    pdf.rect(10, box_y, 190, box_h, "DF")
+    pdf.set_xy(12, box_y + 2)
     pdf.set_font("DejaVu", "B", 10)
-    pdf.cell(0, 4, f"ЗАГАЛЬНИЙ ЧАС РОБОТИ: {calc_output.formatted_total_duration} ({calc_output.total_duration_minutes} хв)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    if calc_output.total_duration_minutes >= 60:
+        dur_disp = f"{calc_output.formatted_total_duration} ({calc_output.total_duration_minutes} хв)"
+    else:
+        dur_disp = f"{calc_output.total_duration_minutes} хв"
+    pdf.cell(0, 4.5, f"ЗАГАЛЬНИЙ ЧАС РОБОТИ: {dur_disp}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_x(12)
     pdf.set_font("DejaVu", "", 8)
-    pdf.cell(0, 4, f"Загальний кілометраж до нарахування: {calc_output.total_billable_km:.2f} км | Стоянка на кільці: {calc_output.total_wait_minutes} хв", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.ln(4)
+    pdf.cell(0, 4.2, f"Загальний кілометраж до нарахування: {calc_output.total_billable_km:.2f} км | Стоянка на кільці: {calc_output.total_wait_minutes} хв", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    if has_min_floor:
+        pdf.set_x(12)
+        pdf.set_font("DejaVu", "B", 7.8)
+        pdf.cell(0, 4.2, "Примітка: згідно з тарифом КП «ОМЕТ» мінімальний розрахунковий час замовлення — 1 год (60 хв).", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_y(box_y + box_h + 3)
 
     # Detailed Stops Section for Phase 2 (Rental Run)
     pdf.set_font("DejaVu", "B", 10)
     pdf.cell(0, 6, "ДЕТАЛЬНИЙ ПОЗУПИНКОВИЙ ШЛЯХ ОРЕНДНОГО МАРШРУТУ (ФАЗА 2):", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(1)
 
-    pdf.set_fill_color(230, 235, 245)
-    pdf.set_font("DejaVu", "B", 8)
-    pdf.cell(10, 6, "№", border=1, fill=True, align="C")
-    pdf.cell(70, 6, "Назва зупинки", border=1, fill=True)
-    pdf.cell(75, 6, "Роль зупинки на маршруті", border=1, fill=True)
-    pdf.cell(18, 6, "Пробіг", border=1, fill=True, align="C")
-    pdf.cell(17, 6, "Час", border=1, fill=True, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    # Distribute total wait minutes evenly across turning-loop stops for accurate clock times
+    loop_stop_indices = [
+        idx for idx, st in enumerate(calc_output.phase_2_rental.detailed_stops)
+        if "КІЛЬЦЕ" in st.role
+    ]
+    per_loop_wait: Dict[int, int] = {}
+    if loop_stop_indices and p2.wait_minutes > 0:
+        base_w = p2.wait_minutes // len(loop_stop_indices)
+        rem_w = p2.wait_minutes % len(loop_stop_indices)
+        for i_lp, st_idx in enumerate(loop_stop_indices):
+            per_loop_wait[st_idx] = base_w + (1 if i_lp < rem_w else 0)
 
+    stop_hdr_style = FontFace(emphasis="BOLD", fill_color=(230, 235, 245), size_pt=7.8)
+    highlight_style = FontFace(emphasis="BOLD", fill_color=(250, 250, 230), size_pt=7.5)
+    normal_stop_style = FontFace(size_pt=7.5)
     pdf.set_font("DejaVu", "", 7.5)
-    for st in calc_output.phase_2_rental.detailed_stops:
-        is_highlight = "КІЛЬЦЕ" in st.role or "ФІНАЛЬНА" in st.role or "ПОЧАТКОВА" in st.role or "ПЕРЕД" in st.role
-        if is_highlight:
-            pdf.set_font("DejaVu", "B", 7.5)
-            pdf.set_fill_color(250, 250, 230)
-            fill_row = True
-        else:
-            pdf.set_font("DejaVu", "", 7.5)
-            fill_row = False
+    pdf.set_draw_color(140, 140, 140)
 
-        pdf.cell(10, 5, str(st.seq), border=1, align="C", fill=fill_row)
-        pdf.cell(70, 5, st.stop_name[:38], border=1, fill=fill_row)
-        pdf.cell(75, 5, st.role[:40], border=1, fill=fill_row)
-        pdf.cell(18, 5, f"{st.cumulative_km:.2f} км", border=1, align="C", fill=fill_row)
-        pdf.cell(17, 5, f"{st.cumulative_minutes} хв", border=1, align="C", fill=fill_row, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    acc_wait = 0
+    if pickup_min is not None:
+        with pdf.table(
+            col_widths=(10, 60, 60, 18, 17, 25),
+            text_align=(Align.C, Align.L, Align.L, Align.C, Align.C, Align.C),
+            headings_style=stop_hdr_style,
+            line_height=4.5,
+            padding=1.2,
+        ) as table:
+            hdr = table.row()
+            for col_title in ("№", "Назва зупинки", "Роль зупинки на маршруті", "Пробіг", "Рух", "Графік"):
+                hdr.cell(col_title)
+            for idx, st in enumerate(calc_output.phase_2_rental.detailed_stops):
+                is_highlight = "КІЛЬЦЕ" in st.role or "ФІНАЛЬНА" in st.role or "ПОЧАТКОВА" in st.role or "ПЕРЕД" in st.role
+                arr_min = pickup_min + st.cumulative_minutes + acc_wait
+                wait_here = per_loop_wait.get(idx, 0)
+                if wait_here > 0:
+                    dep_min = arr_min + wait_here
+                    clock_str = f"{_format_clock_hhmm(arr_min, show_next_day=False)} / {_format_clock_hhmm(dep_min)}"
+                    acc_wait += wait_here
+                else:
+                    clock_str = _format_clock_hhmm(arr_min)
+                row = table.row(style=highlight_style if is_highlight else normal_stop_style)
+                row.cell(str(st.seq))
+                row.cell(st.stop_name)
+                row.cell(st.role)
+                row.cell(f"{st.cumulative_km:.2f} км")
+                row.cell(f"{st.cumulative_minutes} хв")
+                row.cell(clock_str)
+    else:
+        with pdf.table(
+            col_widths=(10, 70, 75, 18, 17),
+            text_align=(Align.C, Align.L, Align.L, Align.C, Align.C),
+            headings_style=stop_hdr_style,
+            line_height=4.5,
+            padding=1.2,
+        ) as table:
+            hdr = table.row()
+            for col_title in ("№", "Назва зупинки", "Роль зупинки на маршруті", "Пробіг", "Час"):
+                hdr.cell(col_title)
+            for st in calc_output.phase_2_rental.detailed_stops:
+                is_highlight = "КІЛЬЦЕ" in st.role or "ФІНАЛЬНА" in st.role or "ПОЧАТКОВА" in st.role or "ПЕРЕД" in st.role
+                row = table.row(style=highlight_style if is_highlight else normal_stop_style)
+                row.cell(str(st.seq))
+                row.cell(st.stop_name)
+                row.cell(st.role)
+                row.cell(f"{st.cumulative_km:.2f} км")
+                row.cell(f"{st.cumulative_minutes} хв")
 
     pdf.ln(3)
     pdf.set_font("DejaVu", "B", 8)
@@ -2008,7 +2191,7 @@ def generate_rental_route_sheet_pdf(
 
     pdf.ln(5)
     pdf.set_font("DejaVu", "", 8)
-    pdf.cell(95, 5, "Начальник служби руху: ____________________")
+    pdf.cell(95, 5, "Начальник депо / служби руху: ____________________")
     pdf.cell(95, 5, "Замовник (підпис): ____________________", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     pdf.output(target_path)

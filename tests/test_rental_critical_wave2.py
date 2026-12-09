@@ -433,7 +433,11 @@ async def test_w2_07_reverse_order_lifecycle_and_cancelled_staff_guards() -> Non
             }
         )
 
-        # Етап 1 -> Депо погоджує час
+        # Етап 1 -> Депо погоджує час (двокрокове підтвердження Wave-3)
+        await sh.handle_rental_staff_callback(
+            _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_time_ok:{order.id}", thread_id=15),
+            ctx,
+        )
         await sh.handle_rental_staff_callback(
             _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_time_ok:{order.id}", thread_id=15),
             ctx,
@@ -472,13 +476,17 @@ async def test_w2_07_reverse_order_lifecycle_and_cancelled_staff_guards() -> Non
         cbs_open = [b.callback_data for row in kb_depot_open.inline_keyboard for b in row]
         assert f"rental_staff:depot_assign:{order.id}" in cbs_open
 
-        # Етап 4: Депо призначає борт 914 та водія
+        # Етап 4: Депо призначає борт 914 та водія (з прев'ю підтвердженням Wave-3)
         await sh.handle_rental_staff_callback(
             _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_assign:{order.id}", thread_id=15),
             ctx,
         )
         await sh.handle_staff_group_text_input(
             _make_update(chat_id=-1004341305179, message_text="914, Петренко Олег Іванович, +380501112233", thread_id=15),
+            ctx,
+        )
+        await sh.handle_rental_staff_callback(
+            _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:confirm_depot_assign:{order.id}", thread_id=15),
             ctx,
         )
         o_assigned = await test_db.get_rental_order(order.id)

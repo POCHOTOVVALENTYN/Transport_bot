@@ -187,7 +187,7 @@ def test_price_and_pdf_documents_with_nbu_qr():
     assert bd.vat_20_uah == 1462.42
 
     purpose = build_nbu_iban_payment_purpose("2026-0042-О", "30.10.2026")
-    assert purpose == "*;101;Оплата за оренду трамвайного вагона РЕТРО згідно з Договором №2026-0042-О від 30.10.2026;у т.ч. ПДВ 20%*"
+    assert purpose == "*;101;Оплата за оренду трамвайного вагона РЕТРО згідно з Договором №У-У/2026/0042 від 30.10.2026;у т.ч. ПДВ 20%*"
 
     qr_payload = build_nbu_iban_qr_payload("2026-0042-О", "30.10.2026", 8774.50)
     assert qr_payload.startswith("BCD\n002\n1\nUCT\n")

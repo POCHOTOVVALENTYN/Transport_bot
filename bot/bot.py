@@ -196,9 +196,15 @@ from handlers.rental_client_handlers import (
     rental_start_fix_requisites,
     rental_select_fix_field,
     rental_receive_fixed_requisite,
+    rental_client_cancel_ask,
+    rental_client_cancel_confirm,
+    rental_exit_upload_to_detail,
+    rental_exit_upload_to_list,
+    rental_handle_stale_upload_callback,
 )
 from handlers.rental_staff_handlers import (
     check_rental_timeouts_job,
+    send_rental_pre_trip_reminders_job,
     cmd_add_rental_role,
     cmd_analytics_panel,
     cmd_bind_topic,
@@ -265,6 +271,12 @@ class TransportBot:
             first=120,
             name="check_rental_timeouts_job",
         )
+        self.app.job_queue.run_repeating(
+            send_rental_pre_trip_reminders_job,
+            interval=rental_timeout_seconds,
+            first=180,
+            name="send_rental_pre_trip_reminders_job",
+        )
 
     async def _auto_sync_feedbacks(self, context):
         try:
@@ -283,12 +295,21 @@ class TransportBot:
             logger.error(f"❌ Auto-expire news failed: {e}")
 
 
+    async def _global_error_handler(self, update, context):
+        logger.error("Unhandled exception while processing Telegram update: %s", context.error, exc_info=context.error)
+
+    async def _cmd_start_end_conv(self, update, context):
+        context.user_data.pop("rental_upload_target", None)
+        context.user_data.pop("rental_fix_target", None)
+        await cmd_start(update, context)
+        return ConversationHandler.END
+
     def _setup_handlers(self):
         """Налаштування всіх обробників"""
         logger.info("🔧 Setting up handlers...")
+        self.app.add_error_handler(self._global_error_handler)
 
-        # --- КОМАНДИ ---
-        self.app.add_handler(CommandHandler("start", cmd_start))
+        # --- КОМАНДИ (глобальний /start реєструється ПІСЛЯ ConversationHandler, щоб fallbacks коректно завершували діалоги) ---
         self.app.add_handler(CommandHandler("help", cmd_help))
         self.app.add_handler(CommandHandler("chatid", cmd_chatid))
         self.app.add_handler(CommandHandler("set_rental_chat", cmd_set_rental_chat))
@@ -736,12 +757,14 @@ class TransportBot:
             states={
                 States.RENTAL_SELECT_WAGON: [
                     CallbackQueryHandler(rental_select_wagon, pattern="^rental_wagon:"),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(show_rental_hub, pattern="^rental_hub$"),
                 ],
                 States.RENTAL_SELECT_ROUTE_MODE: [
                     CallbackQueryHandler(rental_select_route_mode, pattern="^rental_rmode:"),
                     CallbackQueryHandler(rental_start_wizard, pattern="^rental_start_wizard$"),
                     CallbackQueryHandler(_prompt_route_mode, pattern="^rental_back_rmode$"),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                 ],
                 States.RENTAL_SELECT_PRESET: [
                     CallbackQueryHandler(rental_select_preset, pattern="^rental_preset:"),
@@ -779,6 +802,7 @@ class TransportBot:
                     CallbackQueryHandler(rental_handle_dashboard_callback, pattern="^rental_dash_"),
                     CallbackQueryHandler(_render_date_selection, pattern="^rental_route_confirm$"),
                     CallbackQueryHandler(_prompt_route_mode, pattern="^rental_back_rmode$"),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(show_rental_hub, pattern="^rental_hub$"),
                 ],
                 States.RENTAL_SELECT_DROPOFF_LOOP: [
@@ -798,15 +822,17 @@ class TransportBot:
                 ],
                 States.RENTAL_SELECT_WAIT_TIME: [
                     CallbackQueryHandler(rental_handle_wait_selected, pattern="^rental_wait:"),
-                    CallbackQueryHandler(_render_route_dashboard, pattern="^rental_back_rmode$"),
+                    CallbackQueryHandler(_prompt_route_mode, pattern="^rental_back_rmode$"),
                 ],
                 States.RENTAL_SELECT_DATE: [
                     CallbackQueryHandler(rental_handle_date_button, pattern="^rental_date:"),
                     MessageHandler(filters.TEXT & ~filters.COMMAND, rental_handle_date_text),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(_render_route_dashboard, pattern="^rental_back_rmode$"),
                 ],
                 States.RENTAL_SELECT_SLOT: [
                     CallbackQueryHandler(rental_handle_slot_selected, pattern="^rental_slot:"),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(_render_date_selection, pattern="^rental_back_date$"),
                 ],
                 States.RENTAL_ENTER_CUSTOM_TIME: [
@@ -815,16 +841,19 @@ class TransportBot:
                 ],
                 States.RENTAL_SELECT_EXTRAS: [
                     CallbackQueryHandler(rental_toggle_extra, pattern="^rental_extra:"),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(rental_prompt_signing_scenario, pattern="^rental_extras_done$"),
                     CallbackQueryHandler(_render_slot_selection, pattern="^rental_back_slot$"),
                 ],
                 States.RENTAL_SELECT_SIGNING_SCENARIO: [
                     CallbackQueryHandler(rental_handle_signing_selected, pattern="^rental_sign:"),
+                    CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(_render_date_selection, pattern="^rental_back_date$"),
                     CallbackQueryHandler(_render_wialon_calculation_and_extras, pattern="^rental_back_extras$"),
                 ],
                 States.RENTAL_SAFETY_BRIEFING: [
                     CallbackQueryHandler(rental_handle_safety_accepted, pattern="^rental_safety_accept$"),
+                    CallbackQueryHandler(rental_prompt_signing_scenario, pattern="^rental_back_signing$"),
                     CallbackQueryHandler(show_rental_hub, pattern="^rental_hub$"),
                 ],
                 States.RENTAL_SELECT_CUSTOMER_TYPE: [
@@ -845,7 +874,6 @@ class TransportBot:
                     MessageHandler(filters.TEXT & ~filters.COMMAND, rental_handle_phone_input),
                 ],
                 States.RENTAL_ENTER_INDIVIDUAL_PASSPORT: [
-                    CallbackQueryHandler(rental_handle_individual_passport_input, pattern="^rental_passp_skip$"),
                     CallbackQueryHandler(rental_handle_back_to_final_confirm, pattern="^rental_back_final_confirm$"),
                     CallbackQueryHandler(_render_individual_phone_input, pattern="^rental_back_phone$"),
                     CallbackQueryHandler(show_rental_hub, pattern="^rental_hub$"),
@@ -944,6 +972,7 @@ class TransportBot:
                 ],
             },
             fallbacks=[
+                CommandHandler("start", self._cmd_start_end_conv),
                 CallbackQueryHandler(show_rental_hub, pattern="^rental_hub$"),
                 CallbackQueryHandler(main_menu, pattern="^main_menu$"),
             ],
@@ -960,22 +989,23 @@ class TransportBot:
             states={
                 States.RENTAL_UPLOAD_SIGNED_DOC: [
                     MessageHandler(
-                        (filters.Document.ALL | filters.PHOTO | filters.TEXT) & ~filters.COMMAND,
+                        filters.ALL & ~filters.COMMAND,
                         rental_receive_uploaded_document,
                     ),
                     CallbackQueryHandler(rental_finish_upload_batch, pattern="^rental_upload_finish:\\d+$"),
                     CallbackQueryHandler(rental_clear_upload_batch, pattern="^rental_upload_clear:\\d+$"),
-                    CallbackQueryHandler(show_rental_contract_detail, pattern="^rental_contract_view:\\d+$"),
+                    CallbackQueryHandler(rental_exit_upload_to_detail, pattern="^rental_contract_view:\\d+$"),
                 ],
                 States.RENTAL_EDIT_REQUISITES: [
                     CallbackQueryHandler(rental_select_fix_field, pattern="^rental_fix_field:\\d+:[a-z_]+$"),
                     CallbackQueryHandler(rental_start_fix_requisites, pattern="^rental_fix_requisites:\\d+$"),
-                    CallbackQueryHandler(show_rental_contract_detail, pattern="^rental_contract_view:\\d+$"),
+                    CallbackQueryHandler(rental_exit_upload_to_detail, pattern="^rental_contract_view:\\d+$"),
                     MessageHandler(filters.TEXT & ~filters.COMMAND, rental_receive_fixed_requisite),
                 ],
             },
             fallbacks=[
-                CallbackQueryHandler(show_my_rental_contracts, pattern="^rental_my_contracts$"),
+                CommandHandler("start", self._cmd_start_end_conv),
+                CallbackQueryHandler(rental_exit_upload_to_list, pattern="^rental_my_contracts$"),
                 CallbackQueryHandler(show_rental_hub, pattern="^rental_hub$"),
                 CallbackQueryHandler(main_menu, pattern="^main_menu$"),
             ],
@@ -991,6 +1021,9 @@ class TransportBot:
         self.app.add_handler(rental_conv)
         self.app.add_handler(rental_upload_conv)
 
+        # Глобальний /start після всіх ConversationHandler
+        self.app.add_handler(CommandHandler("start", cmd_start))
+
         logger.info("✅ All handlers configured")
 
         # --- ГОЛОВНЕ МЕНЮ ---
@@ -1001,6 +1034,9 @@ class TransportBot:
         self.app.add_handler(CallbackQueryHandler(show_rental_rules_info, pattern="^rental_rules_info$"))
         self.app.add_handler(CallbackQueryHandler(show_my_rental_contracts, pattern="^rental_my_contracts$"))
         self.app.add_handler(CallbackQueryHandler(show_rental_contract_detail, pattern="^rental_contract_view:\\d+$"))
+        self.app.add_handler(CallbackQueryHandler(rental_client_cancel_ask, pattern="^rental_client_cancel_ask:\\d+$"))
+        self.app.add_handler(CallbackQueryHandler(rental_client_cancel_confirm, pattern="^rental_client_cancel_confirm:\\d+$"))
+        self.app.add_handler(CallbackQueryHandler(rental_handle_stale_upload_callback, pattern="^rental_upload_(finish|clear):\\d+$"))
         self.app.add_handler(CallbackQueryHandler(handle_rental_redownload_pdfs, pattern="^rental_redownload:\\d+$"))
         self.app.add_handler(CallbackQueryHandler(rental_handle_resend_docs, pattern="^rental_resend_docs:\\d+$"))
         self.app.add_handler(CallbackQueryHandler(rental_handle_delete_file, pattern="^rental_del_file$"))

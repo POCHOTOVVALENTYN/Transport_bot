@@ -1,5 +1,5 @@
 """
-Сервіс генерації договорів оренди (№XXXX-О), рахунків IBAN з QR-кодом НБУ,
+Сервіс генерації договорів оренди (№ У-У/2026/XXXX), рахунків IBAN (з ПДВ 20%),
 електронних посадкових талонів та фінансового розрахунку оренди електротранспорту.
 """
 
@@ -26,7 +26,8 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn, nsdecls
 from fpdf import FPDF
-from fpdf.enums import XPos, YPos
+from fpdf.enums import Align, XPos, YPos
+from fpdf.fonts import FontFace
 from pydantic import BaseModel, Field
 
 from config.settings import (
@@ -91,7 +92,105 @@ DEFAULT_DOC_DIR = Path(tempfile.gettempdir()) / "transport_bot_rentals"
 
 def format_money_ua(val: float) -> str:
     """Форматує суму з розділенням тисяч пробілом: 10 627.95."""
-    return f"{val:,.2f}".replace(",", " ")
+    return f"{float(val or 0.0):,.2f}".replace(",", " ")
+
+
+def compute_vat_breakdown(total_price_uah: float) -> tuple[float, float]:
+    """Єдина канонічна формула виділення ПДВ 20%: повертає (without_vat, vat_20)."""
+    total = round(float(total_price_uah or 0.0), 2)
+    without_vat = round(total / 1.20, 2)
+    vat_20 = round(total - without_vat, 2)
+    return without_vat, vat_20
+
+
+def sanitize_safe_filename(raw_name: Optional[str], max_len: int = 80) -> str:
+    """Безпечно очищує ім'я файлу від шляхів, лапок і керуючих символів."""
+    base = Path(str(raw_name or "document")).name
+    base = re.sub(r"[\r\n\t\"'\\/;<>:|?*]+", "_", base)
+    base = re.sub(r"[^0-9A-Za-zА-Яа-яІіЇїЄєҐґ._\-]+", "_", base).strip("._ ")
+    if not base:
+        base = "document"
+    if len(base) > max_len:
+        stem, dot, ext = base.rpartition(".")
+        if dot and len(ext) <= 10:
+            base = f"{stem[: max_len - len(ext) - 1]}.{ext}"
+        else:
+            base = base[:max_len]
+    return base
+
+
+def _strip_leading_emoji(text: str) -> str:
+    """Прибирає декоративні емодзі на початку назви послуги для офіційних юридичних документів."""
+    cleaned = re.sub(r"^[^\wА-Яа-яІіЇїЄєҐґ]+", "", str(text or "")).strip()
+    return cleaned or str(text or "").strip()
+
+
+def resolve_extra_services_items(order_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Повертає дедуплікований список обраних додаткових послуг з order_data."""
+    raw_keys: List[str] = []
+    if order_data.get("extra_services"):
+        src = order_data.get("extra_services")
+        if isinstance(src, (list, tuple)):
+            raw_keys = [str(x).strip() for x in src if str(x).strip()]
+    elif order_data.get("extra_services_json"):
+        raw_json = order_data.get("extra_services_json")
+        if isinstance(raw_json, str):
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list):
+                    raw_keys = [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                raw_keys = []
+        elif isinstance(raw_json, (list, tuple)):
+            raw_keys = [str(x).strip() for x in raw_json if str(x).strip()]
+
+    items: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_k in raw_keys:
+        if raw_k in seen:
+            continue
+        svc = RENTAL_EXTRA_SERVICES.get(raw_k)
+        if svc:
+            seen.add(raw_k)
+            items.append({
+                "key": raw_k,
+                "title": str(svc["title"]),
+                "plain_title": _strip_leading_emoji(str(svc["title"])),
+                "price_uah": float(svc["price_uah"]),
+            })
+        else:
+            # Спроба зіставити за назвою
+            for k_cat, svc_cat in RENTAL_EXTRA_SERVICES.items():
+                if k_cat not in seen and (_strip_leading_emoji(raw_k).lower() == _strip_leading_emoji(svc_cat["title"]).lower()):
+                    seen.add(k_cat)
+                    items.append({
+                        "key": k_cat,
+                        "title": str(svc_cat["title"]),
+                        "plain_title": _strip_leading_emoji(str(svc_cat["title"])),
+                        "price_uah": float(svc_cat["price_uah"]),
+                    })
+                    break
+    return items
+
+
+def format_wagon_contract_label(wagon_type_raw: Optional[str]) -> str:
+    """Формує коректну юридичну назву рухомого складу для Договору та Рахунку."""
+    raw = str(wagon_type_raw or "").strip()
+    low = raw.lower()
+    if "914" in low or "відкритий" in low:
+        return "трамвай «Ретро» (відкритий вагон №914)"
+    if not raw or "мтв" in low or "ретро" in low or low in ("retro", "retro_mtv"):
+        return "трамвай «Ретро» (МТВ-82)"
+    clean_raw = _strip_leading_emoji(raw)
+    return f"трамвайний вагон ({clean_raw})"
+
+
+def format_director_genitive(full_name: str) -> str:
+    """Повертає родовий відмінок ПІБ директора КП «ОМЕТ» для преамбули договору."""
+    cleaned = str(full_name or "").strip()
+    if cleaned == "Литовчук Микола Володимирович":
+        return "Литовчука Миколи Володимировича"
+    return cleaned
 
 
 # ================= КАТАЛОГ РУХОМОГО СКЛАДУ, ПОПУЛЯРНИХ МАРШРУТІВ ТА ПОСЛУГ =================
@@ -234,16 +333,19 @@ def calculate_rental_price_breakdown(payload: RentalPriceInput) -> RentalPriceBr
 
     extras_price = 0.0
     extras_titles: List[str] = []
+    seen_extra_keys: set[str] = set()
     for key in payload.extra_service_keys:
+        if key in seen_extra_keys:
+            continue
         svc = RENTAL_EXTRA_SERVICES.get(key)
         if svc:
+            seen_extra_keys.add(key)
             extras_price += float(svc["price_uah"])
             extras_titles.append(str(svc["title"]))
 
     extras_price = round(extras_price, 2)
     total_price = round(time_price + extras_price, 2)
-    without_vat = round(total_price / 1.20, 2)
-    vat_20 = round(total_price - without_vat, 2)
+    without_vat, vat_20 = compute_vat_breakdown(total_price)
 
     return RentalPriceBreakdown(
         wagon_key=wagon_info["key"],
@@ -266,13 +368,24 @@ def calculate_rental_price_breakdown(payload: RentalPriceInput) -> RentalPriceBr
     )
 
 
-# ================= ГЕНЕРАЦІЯ QR-КОДУ НБУ ТА РАХУНКУ IBAN (З ПДВ 20%) =================
+# ================= ГЕНЕРАЦІЯ ПРИЗНАЧЕННЯ ПЛАТЕЖУ ТА РАХУНКУ IBAN (З ПДВ 20%) =================
 
-def build_nbu_iban_payment_purpose(contract_number: str, contract_date: str) -> str:
-    """Формує суворий формат призначення платежу IBAN за стандартом НБУ з обов'язковим виділенням ПДВ 20%."""
+def build_nbu_iban_payment_purpose(
+    contract_number: str,
+    contract_date: str,
+    wagon_type: Optional[str] = None,
+) -> str:
+    """Формує суворий формат призначення платежу IBAN за стандартом НБУ з єдиним номером договору та ПДВ 20%."""
+    official_num = format_official_contract_number(contract_number)
+    w_raw = str(wagon_type or "").strip()
+    w_low = w_raw.lower()
+    if not w_raw or "ретро" in w_low or "мтв" in w_low or "914" in w_low or w_low in ("retro", "retro_mtv", "retro_914"):
+        wagon_part = "трамвайного вагона РЕТРО"
+    else:
+        wagon_part = f"трамвайного вагона ({_strip_leading_emoji(w_raw)})"
     return (
-        f"*;101;Оплата за оренду трамвайного вагона РЕТРО згідно з Договором "
-        f"№{contract_number} від {contract_date};у т.ч. ПДВ 20%*"
+        f"*;101;Оплата за оренду {wagon_part} згідно з Договором "
+        f"№{official_num} від {contract_date};у т.ч. ПДВ 20%*"
     )
 
 
@@ -324,7 +437,7 @@ def generate_rental_iban_invoice_pdf(
 ) -> str:
     """
     Генерує офіційний Рахунок-фактуру на безготівкову оплату за реквізитами IBAN
-    разом із вбудованим QR-кодом НБУ.
+    (без QR-коду, з автопереносом таблиці fpdf2 та єдиним номером договору).
     """
     if not os.path.exists(FONT_PATH):
         raise FileNotFoundError(f"Шрифт DejaVuSans.ttf не знайдено: {FONT_PATH}")
@@ -332,15 +445,20 @@ def generate_rental_iban_invoice_pdf(
     out_dir = Path(target_dir) if target_dir else DEFAULT_DOC_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    contract_number = str(order_data.get("contract_number", "2026-0001-О"))
-    safe_num = contract_number.replace("/", "_").replace(" ", "_")
+    raw_contract_number = str(order_data.get("contract_number") or "2026-0001-О")
+    official_contract_number = format_official_contract_number(raw_contract_number)
+    safe_num = sanitize_safe_filename(official_contract_number.replace("/", "_").replace(" ", "_"))
     pdf_path = str(out_dir / f"IBAN_Invoice_{safe_num}.pdf")
 
     created_date = str(order_data.get("contract_date") or datetime.datetime.now().strftime("%d.%m.%Y"))
-    total_price = float(order_data.get("total_price_uah", 0.0))
-    purpose = build_nbu_iban_payment_purpose(contract_number, created_date)
+    total_price = float(order_data.get("total_price_uah") or 0.0)
+    wagon_title_raw = str(order_data.get("wagon_type") or "")
+    depot_base = str(order_data.get("depot_base") or "ВРМ").strip() or "ВРМ"
+    purpose = build_nbu_iban_payment_purpose(official_contract_number, created_date, wagon_type=wagon_title_raw)
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_left_margin(10)
+    pdf.set_right_margin(10)
     pdf.set_auto_page_break(auto=True, margin=12)
     pdf.add_page()
     pdf.add_font("DejaVu", "", FONT_PATH)
@@ -353,7 +471,7 @@ def generate_rental_iban_invoice_pdf(
     pdf.cell(
         0,
         6,
-        f"РАХУНОК-ФАКТУРА № Р-{contract_number} від {created_date} р.",
+        f"РАХУНОК-ФАКТУРА № Р-{official_contract_number} від {created_date} р.",
         new_x=XPos.LMARGIN,
         new_y=YPos.NEXT,
         align="C",
@@ -387,12 +505,17 @@ def generate_rental_iban_invoice_pdf(
     pdf.cell(184, 5, f"Юридична адреса: {RENTAL_IBAN_COMPANY_ADDRESS}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     cust_type = str(order_data.get("customer_type") or "individual").lower()
-    full_name = str(order_data.get("user_full_name") or "Замовник").strip()
+    full_name = str(order_data.get("company_name") or order_data.get("user_full_name") or "Замовник").strip()
+    if cust_type in ("fop", "фоп"):
+        full_name = re.sub(r"^(?:фоп|фізична\s+особа-підприємець)\s+", "", str(order_data.get("user_full_name") or full_name).strip(), flags=re.IGNORECASE).strip()
+    elif cust_type not in ("legal_entity", "legal", "company", "юридична особа", "юрособа"):
+        full_name = str(order_data.get("user_full_name") or "Замовник").strip()
+
     tax_id = str(order_data.get("user_tax_id") or "").strip()
     phone = str(order_data.get("user_phone") or "").strip()
     addr = str(order_data.get("user_address") or "").strip()
 
-    if cust_type in ("legal_entity", "company", "юридична особа"):
+    if cust_type in ("legal_entity", "legal", "company", "юридична особа", "юрособа"):
         payer_label = f"Платник (Юридична особа): {full_name} | ЄДРПОУ: {tax_id} | Тел.: {phone}"
     elif cust_type in ("fop", "фоп"):
         payer_label = f"Платник (ФОП): {full_name} | РНОКПП: {tax_id} | Тел.: {phone}"
@@ -413,81 +536,106 @@ def generate_rental_iban_invoice_pdf(
     pdf.set_draw_color(80, 80, 80)
     pdf.rect(10, top_y, 190, block_end_y - top_y, "D")
 
-    # 2. Призначення платежу (обов'язковий блок із захистом від виходу тексту за межі)
+    # 2. Призначення платежу (обов'язковий блок адаптивної висоти)
     box_y = block_end_y + 3
-    pdf.set_fill_color(255, 255, 255)
-    pdf.set_draw_color(80, 80, 80)
-    pdf.rect(10, box_y, 190, 18, "DF")
     pdf.set_xy(13, box_y + 2)
     pdf.set_font("DejaVu", "B", 8.5)
     pdf.cell(184, 4.5, "ОБОВ'ЯЗКОВЕ ПРИЗНАЧЕННЯ ПЛАТЕЖУ ПРИ ОПЛАТІ:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(13)
     pdf.set_font("DejaVu", "B", 7.8)
-    pdf.multi_cell(184, 4.2, purpose)
-    pdf.set_y(box_y + 21)
+    pdf.multi_cell(184, 4.2, purpose, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    box_end_y = max(box_y + 18, pdf.get_y() + 2)
+    pdf.set_draw_color(80, 80, 80)
+    pdf.rect(10, box_y, 190, box_end_y - box_y, "D")
+    pdf.set_y(box_end_y + 3)
 
-    # Таблиця послуг (суворий монохром)
-    pdf.set_fill_color(245, 245, 245)
-    pdf.set_draw_color(120, 120, 120)
-    pdf.set_font("DejaVu", "B", 8.5)
-    pdf.cell(10, 7, "№", border=1, fill=True, align="C")
-    pdf.cell(105, 7, "Найменування послуги згідно з Договором №" + contract_number, border=1, fill=True)
-    pdf.cell(25, 7, "Кількість", border=1, fill=True, align="C")
-    pdf.cell(25, 7, "Тариф (з ПДВ)", border=1, fill=True, align="C")
-    pdf.cell(25, 7, "Сума (грн)", border=1, fill=True, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    pdf.set_font("DejaVu", "", 8.5)
-    total_minutes = int(order_data.get("total_duration_min", 0))
+    # 3. Таблиця послуг через fpdf2 pdf.table() (автоперенос, жодних перекриттів)
+    total_minutes = int(order_data.get("total_duration_min") or 0)
     billable_minutes = max(RENTAL_MIN_ORDER_MINUTES, total_minutes)
-    extras_price = float(order_data.get("extras_price_uah", 0.0))
-    time_price = round(float(order_data.get("time_price_uah", 0.0)) or (total_price - extras_price), 2)
-    without_vat = round(total_price / 1.20, 2)
-    vat_20 = round(total_price - without_vat, 2)
+    extras_items = resolve_extra_services_items(order_data)
+    extras_price = float(order_data.get("extras_price_uah") or 0.0)
+    if extras_price <= 0 and extras_items:
+        extras_price = round(sum(it["price_uah"] for it in extras_items), 2)
+    time_price = round(float(order_data.get("time_price_uah") or 0.0) or max(0.0, total_price - extras_price), 2)
+    without_vat, vat_20 = compute_vat_breakdown(total_price)
 
     h_part = billable_minutes // 60
     m_part = billable_minutes % 60
     time_qty_label = f"{billable_minutes} хв ({h_part}г {m_part:02d}хв)" if m_part else f"{h_part} год"
 
-    wagon_title_raw = str(order_data.get("wagon_type") or "")
-    if "914" in wagon_title_raw or "відкритий" in wagon_title_raw.lower():
-        service_name = "Оренда відкритого ретро-вагона №914 (подача з ВРМ + маршрут + заїзд)"
+    w_low = wagon_title_raw.lower()
+    if "914" in w_low or "відкритий" in w_low:
+        service_base = f"Оренда відкритого ретро-вагона №914 (подача з {depot_base} + маршрут + заїзд)"
+    elif not wagon_title_raw or "мтв" in w_low or "ретро" in w_low or w_low in ("retro", "retro_mtv"):
+        service_base = f"Оренда ретро-вагона МТВ-82 (подача з {depot_base} + маршрут + заїзд)"
     else:
-        service_name = "Оренда ретро-вагона МТВ-82 (подача з ВРМ + маршрут + заїзд)"
+        service_base = f"Оренда вагона {_strip_leading_emoji(wagon_title_raw)} (подача з {depot_base} + маршрут + заїзд)"
 
-    # Рядок 1: Орендний час вагона РЕТРО
-    pdf.cell(10, 6, "1", border=1, align="C")
-    pdf.cell(
-        105,
-        6,
-        service_name,
-        border=1,
-    )
-    pdf.cell(25, 6, time_qty_label, border=1, align="C")
-    pdf.cell(25, 6, f"{format_money_ua(RENTAL_TARIFF_RETRO_HOUR_UAH)}/год", border=1, align="C")
-    pdf.cell(25, 6, format_money_ua(time_price), border=1, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    if 0 < total_minutes < RENTAL_MIN_ORDER_MINUTES:
+        service_base += f" (мін. замовлення 1 год; факт. розрахунок: {total_minutes} хв)"
 
-    # Рядок 2: Додаткові послуги (якщо обрано)
-    row_no = 2
-    if extras_price > 0:
-        pdf.cell(10, 6, str(row_no), border=1, align="C")
-        pdf.cell(105, 6, "Додаткові сервісні послуги (прикрашання / аудіо / екскурсовод)", border=1)
-        pdf.cell(25, 6, "1 компл.", border=1, align="C")
-        pdf.cell(25, 6, format_money_ua(extras_price), border=1, align="C")
-        pdf.cell(25, 6, format_money_ua(extras_price), border=1, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        row_no += 1
+    header_face = FontFace(emphasis="BOLD", fill_color=(245, 245, 245), size_pt=8.2)
+    normal_face = FontFace(size_pt=8.2)
+    total_face = FontFace(emphasis="BOLD", fill_color=(240, 240, 240), size_pt=8.8)
 
-    # Підсумок з виділенням ПДВ 20%
-    pdf.set_font("DejaVu", "", 8.5)
-    pdf.cell(165, 6, "Разом без ПДВ:", border=1, align="R")
-    pdf.cell(25, 6, f"{format_money_ua(without_vat)} грн", border=1, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_font("DejaVu", "", 8.2)
+    pdf.set_draw_color(120, 120, 120)
 
-    pdf.cell(165, 6, "ПДВ, 20%:", border=1, align="R")
-    pdf.cell(25, 6, f"{format_money_ua(vat_20)} грн", border=1, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    with pdf.table(
+        col_widths=(10, 86, 30, 32, 32),
+        text_align=(Align.C, Align.L, Align.C, Align.C, Align.R),
+        headings_style=header_face,
+        line_height=5,
+        padding=1.5,
+    ) as table:
+        hdr = table.row()
+        hdr.cell("№")
+        hdr.cell(f"Найменування послуги згідно з Договором № {official_contract_number}")
+        hdr.cell("Кількість")
+        hdr.cell("Тариф (з ПДВ)")
+        hdr.cell("Сума (грн)")
 
-    pdf.set_font("DejaVu", "B", 9.5)
-    pdf.set_fill_color(240, 240, 240)
-    pdf.cell(165, 7, "ВСЬОГО ДО СПЛАТИ З ПДВ:", border=1, fill=True, align="R")
-    pdf.cell(25, 7, f"{format_money_ua(total_price)} грн", border=1, fill=True, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        # Рядок 1: Орендний час вагона
+        r1 = table.row(style=normal_face)
+        r1.cell("1")
+        r1.cell(service_base)
+        r1.cell(time_qty_label)
+        r1.cell(f"{format_money_ua(RENTAL_TARIFF_RETRO_HOUR_UAH)}/год")
+        r1.cell(format_money_ua(time_price))
+
+        # Додаткові послуги — точний перелік обраних позицій
+        row_no = 2
+        if extras_items:
+            for item in extras_items:
+                r_ex = table.row(style=normal_face)
+                r_ex.cell(str(row_no))
+                r_ex.cell(f"Додаткова послуга: {item['plain_title']}")
+                r_ex.cell("1 послуга")
+                r_ex.cell(format_money_ua(item["price_uah"]))
+                r_ex.cell(format_money_ua(item["price_uah"]))
+                row_no += 1
+        elif extras_price > 0:
+            r_ex = table.row(style=normal_face)
+            r_ex.cell(str(row_no))
+            r_ex.cell("Додаткові сервісні послуги згідно із замовленням")
+            r_ex.cell("1 компл.")
+            r_ex.cell(format_money_ua(extras_price))
+            r_ex.cell(format_money_ua(extras_price))
+            row_no += 1
+
+        # Підсумок з виділенням ПДВ 20%
+        r_novat = table.row(style=normal_face)
+        r_novat.cell("Разом без ПДВ:", colspan=4, align=Align.R)
+        r_novat.cell(f"{format_money_ua(without_vat)} грн", align=Align.R)
+
+        r_vat = table.row(style=normal_face)
+        r_vat.cell("ПДВ, 20%:", colspan=4, align=Align.R)
+        r_vat.cell(f"{format_money_ua(vat_20)} грн", align=Align.R)
+
+        r_tot = table.row(style=total_face)
+        r_tot.cell("ВСЬОГО ДО СПЛАТИ З ПДВ:", colspan=4, align=Align.R)
+        r_tot.cell(f"{format_money_ua(total_price)} грн", align=Align.R)
+
     pdf.ln(5)
 
     pdf.set_font("DejaVu", "", 8.5)
@@ -597,8 +745,20 @@ def format_uah_amount_in_words(amount: float) -> str:
         return f5_0
 
     parts: List[str] = []
-    thousands = hryvnias // 1000
+    billions = hryvnias // 1_000_000_000
+    millions = (hryvnias % 1_000_000_000) // 1_000_000
+    thousands = (hryvnias % 1_000_000) // 1000
     rem_hryvnias = hryvnias % 1000
+
+    if billions > 0:
+        b_words = parse_triplet(billions, is_female=False)
+        b_noun = get_noun_form(billions, "мільярд", "мільярди", "мільярдів")
+        parts.append(f"{b_words} {b_noun}")
+
+    if millions > 0:
+        m_words = parse_triplet(millions, is_female=False)
+        m_noun = get_noun_form(millions, "мільйон", "мільйони", "мільйонів")
+        parts.append(f"{m_words} {m_noun}")
 
     if thousands > 0:
         th_words = parse_triplet(thousands, is_female=True)
@@ -656,7 +816,7 @@ def format_departure_datetime(rental_date: Any, time_slot: Optional[str]) -> str
 
     if t_str and t_str not in ("REQUEST", "None", ""):
         return f"{date_part} о {t_str}"
-    return f"{date_part} в узгоджений зі Службою руху час"
+    return f"{date_part} в узгоджений із Депо КП «ОМЕТ» час"
 
 
 def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -674,7 +834,7 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
 
     tokens = full_name.split()
 
-    if cust_type in ("legal_entity", "company", "юридична особа"):
+    if cust_type in ("legal_entity", "legal", "company", "юридична особа", "юрособа"):
         company_name = str(order_data.get("company_name") or full_name).strip()
         signer_title = str(order_data.get("signer_title") or "директора").strip()
         raw_signer_name = str(order_data.get("signer_name") or full_name).strip()
@@ -728,7 +888,7 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
 
         preamble_cust = (
             f"{company_name.upper()}, в особі {signer_title} {signer_name}, "
-            f"який діє на підставі {foundation_doc}, далі – Замовник"
+            f"що діє на підставі {foundation_doc}, далі – Замовник"
         )
         section7_lines = [
             company_name,
@@ -743,8 +903,15 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
         sig_name = signer_name
 
     elif cust_type in ("fop", "фоп"):
-        full_upper = f"ФІЗИЧНА ОСОБА-ПІДПРИЄМЕЦЬ {' '.join(tokens).upper()}"
-        sig_name = f"{tokens[1]} {tokens[0].upper()}" if len(tokens) >= 2 else full_name
+        clean_fop_name = re.sub(
+            r"^(?:фоп|фізична\s+особа-підприємець)\s+",
+            "",
+            full_name,
+            flags=re.IGNORECASE,
+        ).strip() or full_name
+        fop_tokens = clean_fop_name.split()
+        full_upper = f"ФІЗИЧНА ОСОБА-ПІДПРИЄМЕЦЬ {' '.join(fop_tokens).upper()}"
+        sig_name = f"{fop_tokens[1]} {fop_tokens[0].upper()}" if len(fop_tokens) >= 2 else clean_fop_name
         raw_fop_foundation = str(order_data.get("foundation_doc") or "").strip()
         if raw_fop_foundation and raw_fop_foundation.lower() not in ("заповнюється при підписанні", "—", "-"):
             fop_foundation = re.sub(
@@ -759,7 +926,7 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
             f"{full_upper}, що діє на підставі {fop_foundation}, далі – Замовник"
         )
         section7_lines = [
-            f"ФОП {full_name.upper()}",
+            f"ФОП {clean_fop_name.upper()}",
             addr,
             f"РНОКПП (ІПН) {tax_id}",
             f"Тел.: {phone}",
@@ -767,7 +934,7 @@ def parse_customer_details(order_data: Dict[str, Any]) -> Dict[str, Any]:
         signature_title = "Фізична особа-підприємець"
         signature_line = f"_____________ {sig_name}"
         foundation_line = ""
-        short_name = f"ФОП {full_name}"
+        short_name = f"ФОП {clean_fop_name}"
 
     else:  # individual
         if len(tokens) >= 3:
@@ -840,11 +1007,11 @@ def format_official_contract_number(raw_num: Optional[str]) -> str:
     raw = str(raw_num).strip()
     if raw.startswith("У-У/"):
         return raw
-    clean = raw.replace("-О", "").replace("О", "")
+    clean = re.sub(r"-О$", "", raw, flags=re.IGNORECASE)
     parts = clean.split("-")
-    if len(parts) == 2:
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
         return f"У-У/{parts[0]}/{parts[1]}"
-    return f"У-У/{raw}"
+    return f"У-У/{clean}"
 
 
 # ================= ГЕНЕРАЦІЯ ДОГОВОРУ ОРЕНДИ ТА ПЕРЕВЕЗЕННЯ (PDF & DOCX) =================
@@ -864,9 +1031,9 @@ def generate_rental_contract_pdf(
     out_dir = Path(target_dir) if target_dir else DEFAULT_DOC_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_contract_number = str(order_data.get("contract_number", "2026-0001-О"))
+    raw_contract_number = str(order_data.get("contract_number") or "2026-0001-О")
     official_contract_number = format_official_contract_number(raw_contract_number)
-    safe_num = official_contract_number.replace("/", "_").replace(" ", "_")
+    safe_num = sanitize_safe_filename(official_contract_number.replace("/", "_").replace(" ", "_"))
     pdf_path = str(out_dir / f"Contract_{safe_num}.pdf")
 
     contract_date_str = format_contract_date(order_data.get("contract_date") or order_data.get("rental_date"))
@@ -878,18 +1045,39 @@ def generate_rental_contract_pdf(
         order_data.get("via_loops"),
     )
 
-    total_price = float(order_data.get("total_price_uah", 0.0))
-    without_vat = round(total_price / 1.20, 2)
-    vat_20 = round(total_price - without_vat, 2)
+    total_price = float(order_data.get("total_price_uah") or 0.0)
+    without_vat, vat_20 = compute_vat_breakdown(total_price)
     total_words = format_uah_amount_in_words(total_price)
 
-    w_type_str = str(order_data.get("wagon_type", "")).lower()
-    if "914" in w_type_str or "відкритий" in w_type_str:
-        wagon_contract_label = "трамвай «Ретро» (відкритий вагон №914)"
+    extras_items = resolve_extra_services_items(order_data)
+    extras_price = float(order_data.get("extras_price_uah") or 0.0)
+    if extras_price <= 0 and extras_items:
+        extras_price = round(sum(it["price_uah"] for it in extras_items), 2)
+    base_rental_price = round(max(0.0, total_price - extras_price), 2)
+    actual_minutes = int(order_data.get("total_duration_min") or 0)
+
+    wagon_contract_label = format_wagon_contract_label(order_data.get("wagon_type"))
+    director_genitive = format_director_genitive(RENTAL_DIRECTOR_FULL_NAME)
+
+    clause_1_1 = (
+        f"1.1. Замовник оплачує, а Виконавець зобов’язується надати послугу по перевезенню "
+        f"електричним транспортом – а саме: транспортний засіб – {wagon_contract_label}, по маршруту: {route_str}"
+    )
+    if extras_items:
+        extras_list_txt = ", ".join(it["plain_title"] for it in extras_items)
+        clause_1_1 += f", а також додаткові сервісні послуги: {extras_list_txt}."
     else:
-        wagon_contract_label = "трамвай «Ретро» (МТВ-82)"
+        clause_1_1 += "."
+
+    clause_3_2_note = "розраховується з урахуванням виїзду та заїзду в депо"
+    if 0 < actual_minutes < RENTAL_MIN_ORDER_MINUTES:
+        clause_3_2_note += f"; застосовано мінімальний розрахунковий тариф 1 год (60 хв) при фактичному розрахунку {actual_minutes} хв"
+    if extras_price > 0:
+        clause_3_2_note += f"; у т.ч. оренда вагона — {format_money_ua(base_rental_price)} грн., додаткові послуги — {format_money_ua(extras_price)} грн."
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_left_margin(12)
+    pdf.set_right_margin(12)
     pdf.set_auto_page_break(auto=True, margin=10)
     pdf.add_page()
 
@@ -910,14 +1098,14 @@ def generate_rental_contract_pdf(
 
     # Місто та дата
     pdf.set_font(fn, "", 9)
-    pdf.cell(95, 5, "м. Одеса")
-    pdf.cell(95, 5, contract_date_str, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(93, 5, "м. Одеса")
+    pdf.cell(93, 5, contract_date_str, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(2)
 
     # 2. Преамбула
     preamble = (
         f"КОМУНАЛЬНЕ ПІДПРИЄМСТВО «ОДЕСМІСЬКЕЛЕКТРОТРАНС», в особі директора "
-        f"{RENTAL_DIRECTOR_FULL_NAME}, який діє на підставі Статуту, далі – Виконавець, з однієї сторони, та "
+        f"{director_genitive}, який діє на підставі Статуту, далі – Виконавець, з однієї сторони, та "
         f"{customer['preamble_customer']}, з другої сторони, уклали цей "
         f"Договір надання послуг по перевезенню (далі – Договір) про таке:"
     )
@@ -932,8 +1120,7 @@ def generate_rental_contract_pdf(
     pdf.multi_cell(
         0,
         4.1,
-        f"1.1. Замовник оплачує, а Виконавець зобов’язується надати послугу по перевезенню "
-        f"електричним транспортом – а саме: транспортний засіб – {wagon_contract_label}, по маршруту: {route_str}.\n"
+        f"{clause_1_1}\n"
         f"1.2. Надання послуг підтверджується складанням актів надання послуг.",
         align="J",
     )
@@ -967,7 +1154,7 @@ def generate_rental_contract_pdf(
         f"3.1. Засобом платежу є національна валюта – гривня.\n"
         f"3.2. Розмір плати за надання послуг, що є предметом цього договору складає "
         f"{format_money_ua(total_price)} грн. ({total_words}), з урахуванням ПДВ {format_money_ua(vat_20)} грн. "
-        f"(розраховується з урахуванням виїзду та заїзду в депо).\n"
+        f"({clause_3_2_note}).\n"
         f"3.3. Плата за надання послуг по перевезенню здійснюється Замовником в безготівковій формі у розмірі "
         f"100% передоплати шляхом перерахування коштів відповідно до встановленого рахунку протягом трьох "
         f"банківських днів з моменту підписання Договору на розрахунковий рахунок Виконавця згідно розділу 7 даного Договору.",
@@ -1040,8 +1227,8 @@ def generate_rental_contract_pdf(
         pdf.add_page()
         y_pos = pdf.get_y()
 
-    w_left = 90
-    w_right = 96
+    w_left = 88
+    w_right = 94
     x_left = pdf.get_x()
     x_right = x_left + w_left + 4
 
@@ -1074,7 +1261,7 @@ def generate_rental_contract_pdf(
     pdf.cell(w_left, 4.5, "ЗАМОВНИК", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(x_left)
     pdf.set_font(fn, "", 8)
-    pdf.multi_cell(w_left, 3.8, customer_req_text)
+    pdf.multi_cell(w_left, 3.8, customer_req_text, wrapmode="CHAR")
     y_left_end = pdf.get_y()
 
     # Права колонка: ВИКОНАВЕЦЬ (реквізити)
@@ -1083,7 +1270,7 @@ def generate_rental_contract_pdf(
     pdf.cell(w_right, 4.5, "ВИКОНАВЕЦЬ", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(x_right)
     pdf.set_font(fn, "", 8)
-    pdf.multi_cell(w_right, 3.8, omet_req_text)
+    pdf.multi_cell(w_right, 3.8, omet_req_text, wrapmode="CHAR")
     y_right_end = pdf.get_y()
 
     # Місце підписання замовника має бути на одному рівні з місцем підписання директора КП ОМЕТ
@@ -1137,9 +1324,9 @@ def generate_rental_contract_docx(
     out_dir = Path(target_dir) if target_dir else DEFAULT_DOC_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_contract_number = str(order_data.get("contract_number", "2026-0001-О"))
+    raw_contract_number = str(order_data.get("contract_number") or "2026-0001-О")
     official_contract_number = format_official_contract_number(raw_contract_number)
-    safe_num = official_contract_number.replace("/", "_").replace(" ", "_")
+    safe_num = sanitize_safe_filename(official_contract_number.replace("/", "_").replace(" ", "_"))
     docx_path = str(out_dir / f"Contract_{safe_num}.docx")
 
     contract_date_str = format_contract_date(order_data.get("contract_date") or order_data.get("rental_date"))
@@ -1151,16 +1338,35 @@ def generate_rental_contract_docx(
         order_data.get("via_loops"),
     )
 
-    total_price = float(order_data.get("total_price_uah", 0.0))
-    without_vat = round(total_price / 1.20, 2)
-    vat_20 = round(total_price - without_vat, 2)
+    total_price = float(order_data.get("total_price_uah") or 0.0)
+    without_vat, vat_20 = compute_vat_breakdown(total_price)
     total_words = format_uah_amount_in_words(total_price)
 
-    w_type_str = str(order_data.get("wagon_type", "")).lower()
-    if "914" in w_type_str or "відкритий" in w_type_str:
-        wagon_contract_label = "трамвай «Ретро» (відкритий вагон №914)"
+    extras_items = resolve_extra_services_items(order_data)
+    extras_price = float(order_data.get("extras_price_uah") or 0.0)
+    if extras_price <= 0 and extras_items:
+        extras_price = round(sum(it["price_uah"] for it in extras_items), 2)
+    base_rental_price = round(max(0.0, total_price - extras_price), 2)
+    actual_minutes = int(order_data.get("total_duration_min") or 0)
+
+    wagon_contract_label = format_wagon_contract_label(order_data.get("wagon_type"))
+    director_genitive = format_director_genitive(RENTAL_DIRECTOR_FULL_NAME)
+
+    clause_1_1 = (
+        f"1.1. Замовник оплачує, а Виконавець зобов’язується надати послугу по перевезенню "
+        f"електричним транспортом – а саме: транспортний засіб – {wagon_contract_label}, по маршруту: {route_str}"
+    )
+    if extras_items:
+        extras_list_txt = ", ".join(it["plain_title"] for it in extras_items)
+        clause_1_1 += f", а також додаткові сервісні послуги: {extras_list_txt}."
     else:
-        wagon_contract_label = "трамвай «Ретро» (МТВ-82)"
+        clause_1_1 += "."
+
+    clause_3_2_note = "розраховується з урахуванням виїзду та заїзду в депо"
+    if 0 < actual_minutes < RENTAL_MIN_ORDER_MINUTES:
+        clause_3_2_note += f"; застосовано мінімальний розрахунковий тариф 1 год (60 хв) при фактичному розрахунку {actual_minutes} хв"
+    if extras_price > 0:
+        clause_3_2_note += f"; у т.ч. оренда вагона — {format_money_ua(base_rental_price)} грн., додаткові послуги — {format_money_ua(extras_price)} грн."
 
     doc = docx.Document()
 
@@ -1190,16 +1396,34 @@ def generate_rental_contract_docx(
     p_sub.paragraph_format.line_spacing = 1.15
     p_sub.add_run("надання послуг по перевезенню")
 
-    # 2. Місто та дата
-    p_date = doc.add_paragraph()
-    p_date.paragraph_format.space_after = Pt(12)
-    p_date.paragraph_format.line_spacing = 1.15
-    p_date.add_run(f"м. Одеса{' ' * 68}{contract_date_str}")
+    # 2. Місто та дата (двоколонкова таблиця без рамок замість 68 пробілів)
+    date_tbl = doc.add_table(rows=1, cols=2)
+    date_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    d_left, d_right = date_tbl.rows[0].cells
+    d_left.width = Cm(8.5)
+    d_right.width = Cm(8.5)
+    p_dl = d_left.paragraphs[0]
+    p_dl.paragraph_format.space_after = Pt(6)
+    p_dl.add_run("м. Одеса")
+    p_dr = d_right.paragraphs[0]
+    p_dr.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    p_dr.paragraph_format.space_after = Pt(6)
+    p_dr.add_run(contract_date_str)
+    for d_cell in (d_left, d_right):
+        d_tcPr = d_cell._element.get_or_add_tcPr()
+        d_tcPr.append(
+            parse_xml(
+                f'<w:tcBorders {nsdecls("w")}>'
+                f'<w:top w:val="none"/><w:left w:val="none"/>'
+                f'<w:bottom w:val="none"/><w:right w:val="none"/>'
+                f'</w:tcBorders>'
+            )
+        )
 
     # 3. Преамбула
     preamble_text = (
         f"КОМУНАЛЬНЕ ПІДПРИЄМСТВО «ОДЕСМІСЬКЕЛЕКТРОТРАНС», в особі директора "
-        f"{RENTAL_DIRECTOR_FULL_NAME}, який діє на підставі Статуту, далі – Виконавець, з однієї сторони, та "
+        f"{director_genitive}, який діє на підставі Статуту, далі – Виконавець, з однієї сторони, та "
         f"{customer['preamble_customer']}, з другої сторони, уклали цей "
         f"Договір надання послуг по перевезенню (далі – Договір) про таке:"
     )
@@ -1229,10 +1453,7 @@ def generate_rental_contract_docx(
 
     # 1. ПРЕДМЕТ ТА ЗАГАЛЬНІ УМОВИ ДОГОВОРУ
     _add_section_header("1. ПРЕДМЕТ ТА ЗАГАЛЬНІ УМОВИ ДОГОВОРУ")
-    _add_clause(
-        f"1.1. Замовник оплачує, а Виконавець зобов’язується надати послугу по перевезенню "
-        f"електричним транспортом – а саме: транспортний засіб – {wagon_contract_label}, по маршруту: {route_str}."
-    )
+    _add_clause(clause_1_1)
     _add_clause("1.2. Надання послуг підтверджується складанням актів надання послуг.")
 
     # 2. ОБОВ'ЯЗКИ ТА ПРАВА СТОРІН
@@ -1248,7 +1469,7 @@ def generate_rental_contract_docx(
     _add_clause(
         f"3.2. Розмір плати за надання послуг, що є предметом цього договору складає "
         f"{format_money_ua(total_price)} грн. ({total_words}), з урахуванням ПДВ {format_money_ua(vat_20)} грн. "
-        f"(розраховується з урахуванням виїзду та заїзду в депо)."
+        f"({clause_3_2_note})."
     )
     _add_clause(
         "3.3. Плата за надання послуг по перевезенню здійснюється Замовником в безготівковій формі "
@@ -1338,13 +1559,12 @@ def generate_rental_contract_docx(
         f"IBAN {RENTAL_IBAN_ACCOUNT};\n"
         f"в {RENTAL_BANK_NAME}; МФО {RENTAL_BANK_MFO};\n"
         f"IBAN {RENTAL_IBAN_ACCOUNT_SECONDARY};\n"
-        f"в {RENTAL_BANK_NAME_SECONDARY};\n"
-        f"МФО {RENTAL_BANK_MFO_SECONDARY}\n"
+        f"в {RENTAL_BANK_NAME_SECONDARY}; МФО {RENTAL_BANK_MFO_SECONDARY};\n"
         f"Код ЄДРПОУ {RENTAL_EDRPOU};\n"
         f"ІПН {RENTAL_VAT_IPN};\n"
         f"Свід. № {RENTAL_VAT_CERTIFICATE};\n"
         f"Тел.: {RENTAL_COMPANY_PHONE}\n\n"
-        "Директор\n\n"
+        "Директор КП «ОМЕТ»\n\n"
         f"____________________ {RENTAL_IBAN_DIRECTOR_NAME}"
     )
     p_o.add_run(omet_text_block)
@@ -1374,8 +1594,8 @@ def generate_rental_boarding_pass_pdf(
     target_dir: Optional[str] = None,
 ) -> str:
     """
-    Генерує Електронний посадковий талон із QR-кодом верифікації після призначення депо
-    конкретного бортового номера та водія.
+    Генерує чистий Електронний посадковий талон (наряд-допуск, без QR-коду)
+    після призначення депо конкретного бортового номера та водія.
     """
     if not os.path.exists(FONT_PATH):
         raise FileNotFoundError(f"Шрифт DejaVuSans.ttf не знайдено: {FONT_PATH}")
@@ -1383,103 +1603,121 @@ def generate_rental_boarding_pass_pdf(
     out_dir = Path(target_dir) if target_dir else DEFAULT_DOC_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    contract_number = str(order_data.get("contract_number", "2026-0001-О"))
-    safe_num = contract_number.replace("/", "_").replace(" ", "_")
+    raw_contract_number = str(order_data.get("contract_number") or "2026-0001-О")
+    official_contract_number = format_official_contract_number(raw_contract_number)
+    safe_num = sanitize_safe_filename(official_contract_number.replace("/", "_").replace(" ", "_"))
     pdf_path = str(out_dir / f"BoardingPass_{safe_num}.pdf")
-    qr_path = str(out_dir / f"qr_pass_{safe_num}.png")
 
-    verify_payload = (
-        f"OGET-RENTAL-PASS\n"
-        f"CONTRACT:{contract_number}\n"
-        f"ORDER:{order_data.get('order_uid', '')}\n"
-        f"DATE:{order_data.get('rental_date', '')} {order_data.get('rental_time_slot', '')}\n"
-        f"BOARD:{order_data.get('assigned_board_number', '—')}\n"
-        f"CUSTOMER:{order_data.get('user_full_name', '')}"
-    )
-    _create_qr_png(verify_payload, qr_path)
+    wagon_raw = str(order_data.get("wagon_type") or "Ретро-трамвай МТВ-82")
+    wagon_clean = _strip_leading_emoji(wagon_raw)
+    w_low = wagon_raw.lower()
+    is_open_wagon = "914" in w_low or "відкритий" in w_low
+    capacity = int(order_data.get("capacity_seats") or 40)
+    extras_items = resolve_extra_services_items(order_data)
+
+    customer_label = str(order_data.get("company_name") or order_data.get("user_full_name") or "").strip()
 
     pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_left_margin(10)
+    pdf.set_right_margin(10)
+    pdf.set_auto_page_break(auto=True, margin=12)
     pdf.add_page()
     pdf.add_font("DejaVu", "", FONT_PATH)
     pdf.add_font("DejaVu", "B", BOLD_FONT_PATH)
 
-    pdf.set_fill_color(255, 255, 255)
-    pdf.set_draw_color(80, 80, 80)
-    pdf.rect(10, 12, 190, 152, "DF")
-
-    pdf.set_xy(15, 16)
+    top_y = 12
+    pdf.set_xy(15, top_y + 4)
     pdf.set_font("DejaVu", "B", 13)
-    pdf.cell(130, 7, "ЕЛЕКТРОННИЙ ПОСАДКОВИЙ ТАЛОН (НАРЯД-ДОПУСК)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(180, 6.5, "ЕЛЕКТРОННИЙ ПОСАДКОВИЙ ТАЛОН (НАРЯД-ДОПУСК)", align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(15)
     pdf.set_font("DejaVu", "B", 10.5)
-    pdf.cell(130, 5.5, f"Договір № {contract_number} | Замовлення {order_data.get('order_uid', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.ln(1)
+    pdf.multi_cell(180, 5.5, f"Договір № {official_contract_number} | Замовлення {order_data.get('order_uid', '')}", align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.ln(2)
 
     pdf.set_x(15)
     pdf.set_font("DejaVu", "", 9)
-    pdf.cell(130, 5, f"Замовник: {order_data.get('user_full_name', '')} ({order_data.get('user_phone', '')})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(180, 5, f"Замовник: {customer_label} ({order_data.get('user_phone', '')})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(15)
-    pdf.cell(130, 5, f"Дата та час подачі: {order_data.get('rental_date', '')} о {order_data.get('rental_time_slot', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(180, 5, f"Дата та час подачі: {order_data.get('rental_date', '')} о {order_data.get('rental_time_slot', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(15)
-    pdf.cell(130, 5, f"Кільце посадки: {order_data.get('pickup_stop', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(180, 5, f"Пункт посадки: {order_data.get('pickup_stop', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(15)
-    pdf.cell(130, 5, f"Кільце висадки: {order_data.get('dropoff_stop', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(180, 5, f"Пункт висадки: {order_data.get('dropoff_stop', '')}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(15)
     pdf.set_font("DejaVu", "B", 9.5)
-    pdf.cell(
-        130,
+    pdf.multi_cell(
+        180,
         5,
-        f"Рухомий склад: {order_data.get('wagon_type', '')} (до 40 місць) | Бортовий № {order_data.get('assigned_board_number', '—')}",
+        f"Рухомий склад: {wagon_clean} (до {capacity} місць) | Бортовий № {order_data.get('assigned_board_number', '—')}",
         new_x=XPos.LMARGIN,
         new_y=YPos.NEXT,
     )
     pdf.set_x(15)
-    pdf.cell(
-        130,
+    pdf.multi_cell(
+        180,
         5,
         f"Водій: {order_data.get('assigned_driver_name', '—')} (тел.: {order_data.get('assigned_driver_phone', '—')})",
         new_x=XPos.LMARGIN,
         new_y=YPos.NEXT,
     )
+    if extras_items:
+        extras_txt = ", ".join(it["plain_title"] for it in extras_items)
+        pdf.set_x(15)
+        pdf.set_font("DejaVu", "", 8.8)
+        pdf.multi_cell(180, 4.8, f"Додаткові послуги: {extras_txt}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_x(15)
-    pdf.set_font("DejaVu", "", 8.5)
-    pdf.cell(130, 5, "Статус: ПОВНІСТЮ ПОГОДЖЕНО ТА ОПЛАЧЕНО (IBAN)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    if os.path.exists(qr_path):
-        pdf.image(qr_path, x=152, y=18, w=42, h=42)
+    pdf.set_font("DejaVu", "B", 8.5)
+    pdf.multi_cell(180, 5, "Статус: ПОВНІСТЮ ПОГОДЖЕНО ТА ОПЛАЧЕНО (IBAN)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     # Роздільник та блок пожежної та технічної безпеки
+    div_y = pdf.get_y() + 2
     pdf.set_draw_color(150, 150, 150)
-    pdf.line(15, 72, 195, 72)
+    pdf.line(15, div_y, 195, div_y)
 
-    pdf.set_xy(15, 75)
+    pdf.set_xy(15, div_y + 3)
     pdf.set_font("DejaVu", "B", 9.5)
-    pdf.cell(180, 5.5, "ПАМ'ЯТКА З ПОЖЕЖНОЇ ТА ЕЛЕКТРОБЕЗПЕКИ (ОБОВ'ЯЗКОВО ПРИ ПОСАДЦІ)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(180, 5.5, "ПАМ'ЯТКА З ПОЖЕЖНОЇ ТА ЕЛЕКТРОБЕЗПЕКИ (ОБОВ'ЯЗКОВО ПРИ ПОСАДЦІ)", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     safety_ts = str(order_data.get("safety_accepted_at") or "Підтверджено електронно під час оформлення")
+    if is_open_wagon:
+        rule_2_text = (
+            "2. ЗАБОРОНЯЄТЬСЯ висовуватися з вікон або за межі огорожі відкритого вагона №914, "
+            "спиратися на поручні/двері під час руху, торкатися електрообладнання та відволікати водія."
+        )
+    else:
+        rule_2_text = (
+            "2. ЗАБОРОНЯЄТЬСЯ висовуватися з вікон вагона, спиратися на двері під час руху, "
+            "торкатися електрообладнання та відволікати водія."
+        )
+
     pdf.set_x(15)
-    pdf.set_font("DejaVu", "", 8)
+    pdf.set_font("DejaVu", "", 8.2)
     pdf.multi_cell(
         180,
-        4.2,
-        "1. У салоні історичного вагона та на відкритому майданчику СУВОРО ЗАБОРОНЕНО: паління (у т.ч. електронних "
+        4.3,
+        "1. У салоні вагона та на посадковому майданчику СУВОРО ЗАБОРОНЕНО: паління (у т.ч. електронних "
         "сигарет, вейпів, IQOS), використання відкритого вогню, свічок, бенгальських вогнів, хлопавок та піротехніки.\n"
-        "2. ЗАБОРОНЯЄТЬСЯ висовуватися з вікон або за межі огорожі відкритого вагона №914, спиратися на двері під час руху, "
-        "торкатися електрообладнання та відволікати водія.\n"
-        "3. Посадка та висадка пасажирів (макс. до 40 осіб) здійснюється виключно під час повної зупинки вагона з дозволу водія-інструктора.\n"
+        f"{rule_2_text}\n"
+        f"3. Посадка та висадка пасажирів (макс. до {capacity} осіб) здійснюється виключно під час повної зупинки вагона з дозволу водія-інструктора.\n"
         "4. Вагон укомплектовано первинними засобами пожежогасіння (вогнегасниками), аптечкою та противідкатними башмаками.\n"
         f"5. Електронний акцепт правил ПБ Замовником у системі: {safety_ts}.",
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
     )
-    pdf.ln(2)
+    pdf.ln(3)
     pdf.set_x(15)
-    pdf.set_font("DejaVu", "B", 8)
-    pdf.cell(
+    pdf.set_font("DejaVu", "B", 8.2)
+    pdf.multi_cell(
         180,
         5,
         "Цільовий інструктаж при посадці провів водій: _______________ / Ознайомлений Замовник: _______________",
         new_x=XPos.LMARGIN,
         new_y=YPos.NEXT,
     )
+
+    frame_end_y = pdf.get_y() + 4
+    pdf.set_draw_color(80, 80, 80)
+    pdf.rect(10, top_y, 190, frame_end_y - top_y, "D")
 
     pdf.output(pdf_path)
     return pdf_path
@@ -1488,61 +1726,79 @@ def generate_rental_boarding_pass_pdf(
 # ================= ВІДПРАВКА ПІДПИСАНОГО ДОГОВОРУ В ЮРИДИЧНИЙ ВІДДІЛ (SMTP) =================
 
 def send_legal_contract_email(
-    file_path: str,
+    file_path: Any,
     contract_number: str,
     customer_name: str,
     signing_scenario: str = "kep",
+    cleanup_files: bool = False,
 ) -> bool:
     """
-    Надсилає підписаний клієнтом договір (.p7s КЕП або скан-копію паперового договору)
+    Надсилає підписаний клієнтом договір (один або кілька файлів: PDF + .p7s КЕП або скан-сторінки)
     на офіційну електронну пошту Юридичного відділу (SMTP_LEGAL_EMAIL).
     """
-    if not SMTP_USER or not SMTP_PASSWORD:
-        logger.warning("⚠️ SMTP_USER / SMTP_PASSWORD не задані, пропускаємо email-відправку в Юрвідділ.")
-        return False
-
-    if not os.path.exists(file_path):
-        logger.error(f"❌ Файл підписаного договору не знайдено: {file_path}")
-        return False
+    paths_list: List[str] = (
+        [str(p) for p in file_path if p]
+        if isinstance(file_path, (list, tuple))
+        else ([str(file_path)] if file_path else [])
+    )
 
     try:
+        if not SMTP_USER or not SMTP_PASSWORD:
+            logger.warning("⚠️ SMTP_USER / SMTP_PASSWORD не задані, пропускаємо email-відправку в Юрвідділ.")
+            return False
+
+        existing_paths = [p for p in paths_list if os.path.exists(p)]
+        if not existing_paths:
+            logger.error(f"❌ Файли підписаного договору не знайдено: {paths_list}")
+            return False
+
+        official_num = format_official_contract_number(contract_number)
         msg = MIMEMultipart()
         msg["From"] = SMTP_USER
         msg["To"] = SMTP_LEGAL_EMAIL
         scenario_label = "КЕП / Дія.Підпис" if signing_scenario == "kep" else "Паперовий договір (скан)"
-        msg["Subject"] = f"[Оренда КП ОМЕТ] Договір №{contract_number} ({scenario_label}) — {customer_name}"
+        msg["Subject"] = f"[Оренда КП ОМЕТ] Договір №{official_num} ({scenario_label}) — {customer_name}"
 
         body = (
             f"Доброго дня!\n\n"
             f"Через офіційний Telegram-бот КП «Одесміськелектротранс» отримано підписаний клієнтом договір оренди.\n"
-            f"• Номер договору: № {contract_number}\n"
+            f"• Номер договору: № {official_num}\n"
             f"• Замовник: {customer_name}\n"
-            f"• Формат підписання: {scenario_label}\n\n"
-            f"Файл договору прикріплено до цього листа та продубльовано в оперативному чаті «Оренда Електротранспорту — Штаб КП ОМЕТ».\n"
+            f"• Формат підписання: {scenario_label}\n"
+            f"• Кількість прикріплених файлів: {len(existing_paths)}\n\n"
+            f"Файли договору прикріплено до цього листа та продубльовано в оперативному чаті «Оренда Електротранспорту — Штаб КП ОМЕТ».\n"
         )
         msg.attach(MIMEText(body, "plain", "utf-8"))
 
-        with open(file_path, "rb") as f:
-            part = MIMEBase("application", "octet-stream")
-            part.set_payload(f.read())
-            encoders.encode_base64(part)
-            part.add_header(
-                "Content-Disposition",
-                f'attachment; filename="{os.path.basename(file_path)}"',
-            )
-            msg.attach(part)
+        for fp in existing_paths:
+            safe_attach_name = sanitize_safe_filename(os.path.basename(fp))
+            with open(fp, "rb") as f:
+                part = MIMEBase("application", "octet-stream")
+                part.set_payload(f.read())
+                encoders.encode_base64(part)
+                part.add_header("Content-Disposition", "attachment", filename=safe_attach_name)
+                msg.attach(part)
 
         if SMTP_PORT == 465:
-            server = smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=10)
+            with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=15) as server:
+                server.login(SMTP_USER, SMTP_PASSWORD)
+                server.sendmail(SMTP_USER, [SMTP_LEGAL_EMAIL], msg.as_string())
         else:
-            server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=10)
-            server.starttls()
+            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=15) as server:
+                server.starttls()
+                server.login(SMTP_USER, SMTP_PASSWORD)
+                server.sendmail(SMTP_USER, [SMTP_LEGAL_EMAIL], msg.as_string())
 
-        server.login(SMTP_USER, SMTP_PASSWORD)
-        server.sendmail(SMTP_USER, [SMTP_LEGAL_EMAIL], msg.as_string())
-        server.quit()
-        logger.info(f"📧 Договір №{contract_number} успішно надіслано до Юрвідділу ({SMTP_LEGAL_EMAIL})")
+        logger.info(f"📧 Договір №{official_num} ({len(existing_paths)} файл.) успішно надіслано до Юрвідділу ({SMTP_LEGAL_EMAIL})")
         return True
     except Exception as exc:
         logger.error(f"❌ Помилка відправки договору №{contract_number} на email Юрвідділу: {exc}")
         return False
+    finally:
+        if cleanup_files:
+            for fp in paths_list:
+                try:
+                    if fp and os.path.exists(fp):
+                        os.remove(fp)
+                except Exception:
+                    pass

@@ -304,6 +304,24 @@
       "depot_code": "ТД-2",
       "transport_type": "TRAM",
       "kind": "PULL_OUT",
+      "terminal_name": "Слобідський ринок",
+      "distance_km": 0.4,
+      "duration_min": 3,
+      "sheet": "ТД-2 ворота -> Слобідський ринок (норматив)"
+    },
+    {
+      "depot_code": "ТД-2",
+      "transport_type": "TRAM",
+      "kind": "PULL_IN",
+      "terminal_name": "Слобідський ринок",
+      "distance_km": 0.4,
+      "duration_min": 3,
+      "sheet": "Слобідський ринок -> ТД-2 ворота (норматив)"
+    },
+    {
+      "depot_code": "ТД-2",
+      "transport_type": "TRAM",
+      "kind": "PULL_OUT",
       "terminal_name": "Херсонський сквер",
       "distance_km": 2.9,
       "duration_min": 12,

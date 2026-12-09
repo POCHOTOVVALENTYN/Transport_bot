@@ -14,6 +14,7 @@ import json
 import os
 import re
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +32,7 @@ from config.settings import (
     RENTAL_MIN_DAYS_PAPER,
     RENTAL_PAPER_LOCK_HOURS,
     RENTAL_RETRO_HUB_IMAGE,
+    RENTAL_TARIFF_RETRO_HOUR_UAH,
     VALENTIN_ADMIN_ID,
 )
 from utils.rental_validators import (
@@ -59,11 +61,15 @@ from services.rental_documents_service import (
     RentalPriceInput,
     build_nbu_iban_payment_purpose,
     calculate_rental_price_breakdown,
+    compute_vat_breakdown,
     format_money_ua,
+    format_official_contract_number,
     generate_rental_boarding_pass_pdf,
     generate_rental_contract_docx,
     generate_rental_contract_pdf,
     generate_rental_iban_invoice_pdf,
+    resolve_extra_services_items,
+    sanitize_safe_filename,
     send_legal_contract_email,
 )
 from services.tram_rental_service import (
@@ -299,6 +305,8 @@ async def show_rental_rules_info(update: Update, context: ContextTypes.DEFAULT_T
     if not update.effective_user or not is_rental_access_allowed(update.effective_user.id):
         return
 
+    minute_rate_display = f"{RENTAL_TARIFF_RETRO_HOUR_UAH / 60.0:.2f}".replace(".", ",")
+    hour_rate_display = format_money_ua(RENTAL_TARIFF_RETRO_HOUR_UAH)
     text = (
         "📋 <b>ПРАВИЛА ОРЕНДИ ТА ТАРИФИ КП «ОМЕТ»</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -306,13 +314,15 @@ async def show_rental_rules_info(update: Update, context: ContextTypes.DEFAULT_T
         "• <b>Фаза 1 (Подача):</b> виїзд вагона з депо ВРМ до початкової зупинки / розворотного кільця посадки.\n"
         "• <b>Фаза 2 (Орендний рейс):</b> рух у загальному потоці трамвайної мережі Одеси + час узгодженої стоянки на кільцях.\n"
         "• <b>Фаза 3 (Заїзд):</b> повернення вагона від кінцевої зупинки у депо ВРМ.\n"
-        "• База нарахування — <b>загальний час зайнятості вагона від виїзду з депо до повернення</b> (збігається з Маршрутним листом): max(60 хв, Загальний час рейсу) × 72,30 грн/хв.\n\n"
-        "2️⃣ <b>Чому тривалі зупинки здійснюються на розворотних кільцях:</b>\n"
-        "Щоб не затримувати регулярний рух міських трамваїв на лінійних зупинках, "
-        "святкове оформлення, фотозупинки та стоянка проводяться виключно на офіційних розворотних кільцях міста.\n\n"
+        f"• База нарахування — <b>загальний час зайнятості вагона від виїзду з депо до повернення</b> (збігається з Маршрутним листом): "
+        f"<b>{hour_rate_display} грн/год</b> (~{minute_rate_display} грн/хв), мінімальне замовлення — 1 год (60 хв).\n\n"
+        "2️⃣ <b>Посадка, висадка та тривалі стоянки:</b>\n"
+        "Посадку/висадку можна замовити на погоджених зупинках маршруту, а святкове оформлення, фотозупинки "
+        "та тривала стоянка (до 10 хв) проводяться виключно на офіційних розворотних кільцях міста.\n\n"
         "3️⃣ <b>Два варіанти підписання договору:</b>\n"
-        "• 📱 <b>Електронний договір (Дія.Підпис / КЕП .p7s):</b> замовлення щонайменше за <b>3 дні</b> до рейсу.\n"
-        "• 🏢 <b>Паперовий договір в Управлінні КП (вул. Водопровідна, 1):</b> замовлення щонайменше за <b>4 дні</b> до рейсу (бронь слоту діє <b>36 годин</b>).\n\n"
+        f"• 📱 <b>Електронний договір (Дія.Підпис / КЕП .p7s):</b> замовлення щонайменше за <b>{RENTAL_MIN_DAYS_KEP} дні</b> до рейсу.\n"
+        f"• 🏢 <b>Паперовий договір в Управлінні КП (вул. Водопровідна, 1, Пн–Пт 08:00–17:00):</b> замовлення щонайменше за <b>{RENTAL_MIN_DAYS_PAPER} дні</b> до рейсу.\n"
+        f"• ⏳ Після погодження часу подачі в Депо бронь слоту діє <b>{RENTAL_PAPER_LOCK_HOURS} годин</b> для завантаження підписаного договору (для обох форматів).\n\n"
         "4️⃣ <b>Офіційна безготівкова оплата IBAN:</b>\n"
         "Оплата здійснюється на офіційний рахунок IBAN КП «ОМЕТ» за сформованим Рахунком-фактурою з обов'язковим призначенням платежу «у т.ч. ПДВ 20%»."
     )
@@ -325,20 +335,14 @@ async def show_rental_rules_info(update: Update, context: ContextTypes.DEFAULT_T
 
 # ================= 2. КРОК 1: ВИБІР РУХОМОГО СКЛАДУ =================
 
-async def rental_start_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    if query:
-        await query.answer()
-    if not update.effective_user or not is_rental_access_allowed(update.effective_user.id):
-        return ConversationHandler.END
-
-    _reset_draft(context)
-
+async def _render_wagon_selection(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    draft = _get_draft(context)
+    is_single_edit = bool(draft.get("_editing_single_field"))
     text = (
         "🚊 <b>КРОК 1 із 6 — РУХОМИЙ СКЛАД</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
         "• <b>🚋 Ретро-трамвай МТВ-82 / Відкритий №914</b>\n"
-        "  Місць: до 40 |\n"
+        "  Місць: до 40\n"
         "  Мінімальне замовлення: 1 година (60 хв)\n"
         "  Історичний екскурсійний трамвай для свят, фотосесій та прогулянок Одесою.\n\n"
         "☀️ <i>Зверніть увагу: відкритий ретро-вагон №914 не має бокового засклення та опалення, "
@@ -348,10 +352,24 @@ async def rental_start_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE
     buttons = [
         [InlineKeyboardButton("🚋 Ретро-трамвай МТВ-82 (закритий салон)", callback_data="rental_wagon:retro_mtv")],
         [InlineKeyboardButton("☀️ Відкритий ретро-вагон №914 (літній)", callback_data="rental_wagon:retro_914")],
-        [InlineKeyboardButton("⬅️ Скасувати / Назад", callback_data="rental_hub")],
     ]
+    if is_single_edit:
+        buttons.append([InlineKeyboardButton("⬅️ Назад до перевірки даних", callback_data="rental_back_final_confirm")])
+    else:
+        buttons.append([InlineKeyboardButton("⬅️ Скасувати / Назад", callback_data="rental_hub")])
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
     return States.RENTAL_SELECT_WAGON
+
+
+async def rental_start_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if query:
+        await query.answer()
+    if not update.effective_user or not is_rental_access_allowed(update.effective_user.id):
+        return ConversationHandler.END
+
+    _reset_draft(context)
+    return await _render_wagon_selection(update, context)
 
 
 async def rental_select_wagon(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -367,26 +385,44 @@ async def rental_select_wagon(update: Update, context: ContextTypes.DEFAULT_TYPE
     draft["engine_wagon_type"] = w_info["engine_wagon_type"]
     draft["depot_code"] = w_info["default_depot"]
 
+    if draft.pop("_editing_single_field", False):
+        draft.pop("_edit_target_kind", None)
+        try:
+            _compute_draft_wialon_and_price(draft)
+        except Exception as exc:
+            logger.warning(f"Не вдалося перерахувати ціну після зміни вагона: {exc}")
+        return await _render_final_confirmation(update, context)
+
     return await _prompt_route_mode(update, context)
+
+
+def _clear_draft_custom_route_state(draft: Dict[str, Any]) -> None:
+    """Очищує тимчасові поля конструктора маршруту при зміні режиму або пресету."""
+    for k in ("via_points", "pickup_direction", "pickup_platform_id", "dropoff_platform_id", "_editing_pickup_from_dash"):
+        draft.pop(k, None)
 
 
 async def _prompt_route_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
+    _clear_draft_custom_route_state(draft)
     text = (
         f"🗺️ <b>КРОК 2 із 6 — ВИБІР МАРШРУТУ (Трамвайна мережа)</b>\n"
-        f"Обраний транспорт: <b>{draft.get('wagon_title')}</b>\n"
+        f"Обраний транспорт: <b>{html.escape(str(draft.get('wagon_title') or ''))}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"Оберіть спосіб побудови маршруту:\n\n"
         f"🌟 <b>Режим А — Популярні готові ретро-маршрути:</b> перевірені екскурсійні маршрути Одесою "
         f"(Аркадія, Парк Шевченка, Великий Фонтан, Хаджибейський лиман).\n"
-        f"🛠️ <b>Режим Б — Конструктор за розворотними кільцями:</b> самостійно оберіть розворотне кільце посадки, "
-        f"будь-яку кількість проміжних розворотних кілець та кільце висадки пасажирів."
+        f"🛠️ <b>Режим Б — Конструктор за зупинками та кільцями:</b> самостійно оберіть зупинку посадки, "
+        f"будь-яку кількість проміжних розворотних кілець та зупинку висадки пасажирів."
     )
     keyboard = [
         [InlineKeyboardButton("🌟 Режим А: Популярні готові маршрути", callback_data="rental_rmode:preset")],
         [InlineKeyboardButton("🛠️ Режим Б: Власний маршрут по кільцях", callback_data="rental_rmode:custom")],
-        [InlineKeyboardButton("⬅️ Назад до вибору вагона", callback_data="rental_start_wizard")],
     ]
+    if draft.get("_editing_single_field"):
+        keyboard.append([InlineKeyboardButton("⬅️ Назад до перевірки даних", callback_data="rental_back_final_confirm")])
+    else:
+        keyboard.append([InlineKeyboardButton("⬅️ Назад до вибору вагона", callback_data="rental_start_wizard")])
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(keyboard))
     return States.RENTAL_SELECT_ROUTE_MODE
 
@@ -424,7 +460,10 @@ async def rental_select_route_mode(update: Update, context: ContextTypes.DEFAULT
         return States.RENTAL_SELECT_PRESET
 
     # Режим Б: Власний конструктор маршруту (будь-яка зупинка або кільце міста)
+    _clear_draft_custom_route_state(draft)
+    draft["preset_name"] = None
     draft["via_loops"] = []
+    draft["dropoff_stop"] = None
     return await _render_stop_selection_hub(update, context, step="pickup")
 
 
@@ -437,6 +476,7 @@ async def rental_select_preset(update: Update, context: ContextTypes.DEFAULT_TYP
         return await _prompt_route_mode(update, context)
 
     draft = _get_draft(context)
+    _clear_draft_custom_route_state(draft)
     draft["preset_name"] = preset["title"]
     draft["pickup_stop"] = preset["pickup_stop"]
     draft["via_loops"] = list(preset["via_loops"])
@@ -490,6 +530,9 @@ async def _render_stop_selection_hub(
         target_state = States.RENTAL_SELECT_VIA_LOOPS
         back_btn = InlineKeyboardButton("⬅️ Назад до початкової зупинки", callback_data="rental_back_pickup")
         keyboard = [
+            [InlineKeyboardButton("🔄 Обрати розворотне кільце", callback_data="rental_stop_loops:via:0")],
+            [InlineKeyboardButton("⭐ Популярні зупинки (ТОП-20)", callback_data="rental_stop_pop:via:0")],
+            [InlineKeyboardButton("📍 Обрати за районами міста", callback_data="rental_stop_districts:via")],
             [InlineKeyboardButton("🔍 Швидкий пошук за назвою", callback_data="rental_stop_search_prompt:via")],
             [InlineKeyboardButton("🏁 Обрати кінцеву зупинку маршруту", callback_data="rental_via_done")],
         ]
@@ -509,12 +552,15 @@ async def _render_stop_selection_hub(
         target_state = States.RENTAL_SELECT_DROPOFF_LOOP
         back_btn = InlineKeyboardButton("⬅️ Назад до проміжних точок", callback_data="rental_back_via")
         keyboard = [
+            [InlineKeyboardButton("🔄 Обрати розворотне кільце", callback_data="rental_stop_loops:dropoff:0")],
+            [InlineKeyboardButton("⭐ Популярні зупинки (ТОП-20)", callback_data="rental_stop_pop:dropoff:0")],
+            [InlineKeyboardButton("📍 Обрати за районами міста", callback_data="rental_stop_districts:dropoff")],
             [InlineKeyboardButton("🔍 Швидкий пошук за назвою", callback_data="rental_stop_search_prompt:dropoff")],
             [back_btn],
         ]
 
     if error_msg:
-        header = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + header
+        header = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + header
 
     await _send_or_edit(update, context, header, InlineKeyboardMarkup(keyboard))
     return target_state
@@ -673,7 +719,7 @@ async def _render_stop_search_prompt(
         "<i>Наприклад: <b>Канатна</b>, <b>Грецька</b>, <b>Філатова</b>, <b>Дерибасівська</b>, <b>Аркадія</b>, <b>Торгова</b></i>"
     )
     if error_msg:
-        header = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + header
+        header = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + header
 
     keyboard = [[InlineKeyboardButton("⬅️ До способів вибору", callback_data=f"rental_stop_hub:{step}")]]
     await _send_or_edit(update, context, header, InlineKeyboardMarkup(keyboard))
@@ -741,7 +787,7 @@ async def rental_handle_stop_search_input(update: Update, context: ContextTypes.
         )
 
     header = (
-        f"🔍 <b>РЕЗУЛЬТАТИ ПОШУКУ ДЛЯ «{query_text}»:</b>\n"
+        f"🔍 <b>РЕЗУЛЬТАТИ ПОШУКУ ДЛЯ «{html.escape(query_text)}»:</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Оберіть потрібну зупинку та напрямок руху:\n"
         "<i>🔄 — розворотне кільце | 🚏 — лінійна зупинка</i>"
@@ -779,7 +825,6 @@ async def rental_handle_stop_search_input(update: Update, context: ContextTypes.
 async def rental_handle_stop_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Фіксує обрану зупинку з напрямком руху та спрямовує на наступний крок."""
     query = update.callback_query
-    await query.answer()
     parts = query.data.split(":")
     step = parts[1]
     idx = int(parts[2])
@@ -794,6 +839,7 @@ async def rental_handle_stop_selected(update: Update, context: ContextTypes.DEFA
     if not pid:
         dir_options = get_stop_directional_options(chosen_stop, vt)
         if len(dir_options) > 1:
+            await query.answer()
             return await _render_stop_direction_picker(update, context, step, idx, chosen_stop, dir_options)
 
     # Визначаємо підпис напрямку руху
@@ -805,6 +851,7 @@ async def rental_handle_stop_selected(update: Update, context: ContextTypes.DEFA
                 break
 
     if step == "pickup":
+        await query.answer()
         draft["pickup_stop"] = chosen_stop
         draft["pickup_platform_id"] = pid
         draft["pickup_direction"] = f"{chosen_stop} ({chosen_direction_label})" if chosen_direction_label else chosen_stop
@@ -815,6 +862,7 @@ async def rental_handle_stop_selected(update: Update, context: ContextTypes.DEFA
         return await _render_stop_selection_hub(update, context, step="via")
 
     elif step == "via":
+        await query.answer()
         context.user_data["rental_pending_via"] = {
             "stop_name": chosen_stop,
             "platform_id": pid,
@@ -823,14 +871,15 @@ async def rental_handle_stop_selected(update: Update, context: ContextTypes.DEFA
         return await _render_via_alighting_prompt(update, context)
 
     else:  # dropoff
-        draft["dropoff_stop"] = chosen_stop
-        draft["dropoff_platform_id"] = pid
-        if draft.get("pickup_stop") == draft.get("dropoff_stop") and not draft.get("via_loops"):
+        if draft.get("pickup_stop") == chosen_stop and not draft.get("via_loops"):
             await query.answer(
                 "Для кільцевого маршруту (посадка і кінцева на одній зупинці) оберіть хоча б одне проміжне розворотне кільце!",
                 show_alert=True,
             )
             return await _render_stop_selection_hub(update, context, step="via")
+        await query.answer()
+        draft["dropoff_stop"] = chosen_stop
+        draft["dropoff_platform_id"] = pid
         return await _render_route_dashboard(update, context)
 
 
@@ -889,7 +938,7 @@ async def _render_via_wait_prompt(
         "Оберіть час стоянки вагона (максимум 10 хв, щоб не порушувати регулярний графік лінійних трамваїв):\n"
     )
     if error_msg:
-        text = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
+        text = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
 
     keyboard = [
         [
@@ -1020,9 +1069,10 @@ async def _render_route_dashboard(
         text = f"⚠️ <b>{html.escape(error_msg)}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
 
     keyboard: list[list[InlineKeyboardButton]] = []
-    if via_pts:
+    del_source = via_pts if via_pts else [{"stop_name": v} for v in (draft.get("via_loops") or [])]
+    if del_source:
         del_row: list[InlineKeyboardButton] = []
-        for i, vp in enumerate(via_pts):
+        for i, _vp in enumerate(del_source):
             del_row.append(InlineKeyboardButton(f"❌ Прибрати №{i + 1}", callback_data=f"rental_dash_del:{i}"))
             if len(del_row) == 2:
                 keyboard.append(del_row)
@@ -1034,9 +1084,24 @@ async def _render_route_dashboard(
         InlineKeyboardButton("➕ Додати ще кільце", callback_data="rental_dash_add_via"),
         InlineKeyboardButton("✏️ Змінити кінцеву", callback_data="rental_dash_edit_dropoff"),
     ])
-    keyboard.append([InlineKeyboardButton("✏️ Змінити початкову зупинку", callback_data="rental_dash_edit_pickup")])
-    keyboard.append([InlineKeyboardButton("✅ Затвердити маршрут та перейти до дати", callback_data="rental_route_confirm")])
-    keyboard.append([InlineKeyboardButton("🔄 Скинути маршрут і почати з нуля", callback_data="rental_dash_reset")])
+    keyboard.append([
+        InlineKeyboardButton("✏️ Змінити початкову", callback_data="rental_dash_edit_pickup"),
+        InlineKeyboardButton("⏱️ Час стоянки", callback_data="rental_dash_edit_wait"),
+    ])
+    confirm_label = (
+        "✅ Зберегти маршрут та повернутися"
+        if draft.get("_editing_single_field")
+        else "✅ Затвердити маршрут та перейти до дати"
+    )
+    keyboard.append([InlineKeyboardButton(confirm_label, callback_data="rental_route_confirm")])
+    keyboard.append([
+        InlineKeyboardButton("⬅️ Змінити режим", callback_data="rental_back_rmode"),
+        InlineKeyboardButton("🔄 Скинути", callback_data="rental_dash_reset"),
+    ])
+    if draft.get("_editing_single_field"):
+        keyboard.append([InlineKeyboardButton("⬅️ Назад до перевірки даних", callback_data="rental_back_final_confirm")])
+    else:
+        keyboard.append([InlineKeyboardButton("🚫 Скасувати", callback_data="rental_hub")])
 
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(keyboard))
     return States.RENTAL_ROUTE_EDITOR_DASHBOARD
@@ -1062,16 +1127,22 @@ async def rental_handle_dashboard_callback(
     if data == "rental_dash_edit_dropoff":
         return await _render_stop_selection_hub(update, context, step="dropoff")
 
+    if data == "rental_dash_edit_wait":
+        return await _prompt_wait_time(update, context)
+
     if data.startswith("rental_dash_del:"):
         idx = int(data.split(":", 1)[1])
         via_pts = draft.get("via_points", [])
-        if 0 <= idx < len(via_pts):
+        if via_pts and 0 <= idx < len(via_pts):
             via_pts.pop(idx)
-        draft["via_loops"] = [p["stop_name"] for p in via_pts]
-        draft["wait_minutes"] = sum(p.get("wait_minutes", 0) for p in via_pts)
+            draft["via_loops"] = [p["stop_name"] for p in via_pts]
+            draft["wait_minutes"] = sum(p.get("wait_minutes", 0) for p in via_pts)
+        elif draft.get("via_loops") and 0 <= idx < len(draft["via_loops"]):
+            draft["via_loops"].pop(idx)
         return await _render_route_dashboard(update, context)
 
     if data == "rental_dash_reset":
+        _clear_draft_custom_route_state(draft)
         draft["via_loops"] = []
         draft["via_points"] = []
         draft["pickup_stop"] = None
@@ -1251,20 +1322,20 @@ async def rental_handle_via_done(update: Update, context: ContextTypes.DEFAULT_T
 
 async def rental_handle_dropoff_loop_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
-    await query.answer()
     idx = int(query.data.split(":")[1])
     draft = _get_draft(context)
     loops = get_available_turning_loops(draft["transport_type"])
-    if 0 <= idx < len(loops):
-        draft["dropoff_stop"] = loops[idx]
+    chosen_loop = loops[idx] if 0 <= idx < len(loops) else draft.get("dropoff_stop")
 
-    if draft["pickup_stop"] == draft["dropoff_stop"] and not draft.get("via_loops"):
+    if draft.get("pickup_stop") == chosen_loop and not draft.get("via_loops"):
         await query.answer(
             "Для кільцевого маршруту (посадка і кінцева на одній зупинці) оберіть хоча б одне проміжне розворотне кільце!",
             show_alert=True,
         )
         return await _render_stop_selection_hub(update, context, step="via")
 
+    await query.answer()
+    draft["dropoff_stop"] = chosen_loop
     return await _render_route_dashboard(update, context)
 
 
@@ -1337,7 +1408,18 @@ async def _render_date_selection(
                 pass
         return await _render_route_dashboard(update, context, error_msg=warn_msg)
 
-    min_date = datetime.date.today() + datetime.timedelta(days=3)
+    if draft.get("_editing_single_field") and draft.get("_edit_target_kind") == "route" and update.callback_query and update.callback_query.data == "rental_route_confirm":
+        draft.pop("_editing_single_field", None)
+        draft.pop("_edit_target_kind", None)
+        try:
+            _compute_draft_wialon_and_price(draft)
+        except Exception as exc:
+            return await _render_route_dashboard(update, context, error_msg=f"Не вдалося побудувати маршрут: {exc}")
+        return await _render_final_confirmation(update, context)
+
+    require_paper = bool(draft.get("_require_paper_min_days")) or draft.get("signing_scenario") == "paper"
+    min_days = RENTAL_MIN_DAYS_PAPER if require_paper else RENTAL_MIN_DAYS_KEP
+    min_date = datetime.date.today() + datetime.timedelta(days=min_days)
 
     weekdays_ua = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
     buttons: List[List[InlineKeyboardButton]] = []
@@ -1358,17 +1440,20 @@ async def _render_date_selection(
     if row:
         buttons.append(row)
 
-    buttons.append([InlineKeyboardButton("⬅️ Змінити час стоянки або маршрут", callback_data="rental_back_rmode")])
+    if draft.get("_editing_single_field"):
+        buttons.append([InlineKeyboardButton("⬅️ Назад до перевірки даних", callback_data="rental_back_final_confirm")])
+    else:
+        buttons.append([InlineKeyboardButton("⬅️ Змінити час стоянки або маршрут", callback_data="rental_back_rmode")])
 
     text = (
         "📅 <b>КРОК 3 із 6 — ОБЕРІТЬ ДАТУ ПОЇЗДКИ</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Найближча доступна дата замовлення — <b>{min_date.strftime('%d.%m.%Y')} (+3 дні)</b>.\n\n"
+        f"Найближча доступна дата замовлення — <b>{min_date.strftime('%d.%m.%Y')} (+{min_days} дні)</b>.\n\n"
         "• Оберіть бажану дату кнопкою нижче;\n"
         "• Або <b>напишіть дату повідомленням</b> у форматі <code>ДД.ММ.РРРР</code> (наприклад: <code>28.05.2026</code>):"
     )
     if error_msg:
-        text = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
+        text = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
 
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
     return States.RENTAL_SELECT_DATE
@@ -1376,10 +1461,27 @@ async def _render_date_selection(
 
 async def rental_handle_date_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
-    await query.answer()
     date_str = query.data.split(":", 1)[1]
     draft = _get_draft(context)
-    draft["rental_date"] = date_str
+    require_paper = bool(draft.get("_require_paper_min_days")) or draft.get("signing_scenario") == "paper"
+    min_days = RENTAL_MIN_DAYS_PAPER if require_paper else RENTAL_MIN_DAYS_KEP
+    min_date = datetime.date.today() + datetime.timedelta(days=min_days)
+    max_date = datetime.date.today() + datetime.timedelta(days=180)
+    try:
+        parsed_date = datetime.datetime.strptime(date_str, "%d.%m.%Y").date()
+    except ValueError:
+        await query.answer("⚠️ Некоректний формат дати.", show_alert=True)
+        return await _render_date_selection(update, context)
+    if parsed_date < min_date or parsed_date > max_date:
+        await query.answer(
+            f"⚠️ Дата поза допустимим діапазоном ({min_date.strftime('%d.%m.%Y')} – {max_date.strftime('%d.%m.%Y')}).",
+            show_alert=True,
+        )
+        return await _render_date_selection(update, context)
+
+    await query.answer()
+    draft["rental_date"] = parsed_date.strftime("%d.%m.%Y")
+    draft.pop("_require_paper_min_days", None)
     return await _render_slot_selection(update, context)
 
 
@@ -1403,13 +1505,16 @@ async def rental_handle_date_text(update: Update, context: ContextTypes.DEFAULT_
             error_msg="Будь ласка, введіть дату у форматі ДД.ММ.РРРР (наприклад, 28.05.2026).",
         )
 
-    min_date = datetime.date.today() + datetime.timedelta(days=3)
+    draft = _get_draft(context)
+    require_paper = bool(draft.get("_require_paper_min_days")) or draft.get("signing_scenario") == "paper"
+    min_days = RENTAL_MIN_DAYS_PAPER if require_paper else RENTAL_MIN_DAYS_KEP
+    min_date = datetime.date.today() + datetime.timedelta(days=min_days)
     max_date = datetime.date.today() + datetime.timedelta(days=180)
     if parsed_date < min_date:
         return await _render_date_selection(
             update,
             context,
-            error_msg=f"Мінімальний термін замовлення — не менше ніж за 3 дні (найближча дата: {min_date.strftime('%d.%m.%Y')}).",
+            error_msg=f"Мінімальний термін замовлення — не менше ніж за {min_days} дні (найближча дата: {min_date.strftime('%d.%m.%Y')}).",
         )
     if parsed_date > max_date:
         return await _render_date_selection(
@@ -1418,8 +1523,8 @@ async def rental_handle_date_text(update: Update, context: ContextTypes.DEFAULT_
             error_msg=f"Бронювання можливе не більше ніж на 180 днів наперед (до {max_date.strftime('%d.%m.%Y')}).",
         )
 
-    draft = _get_draft(context)
     draft["rental_date"] = parsed_date.strftime("%d.%m.%Y")
+    draft.pop("_require_paper_min_days", None)
     return await _render_slot_selection(update, context)
 
 
@@ -1445,37 +1550,66 @@ async def _render_slot_selection(
 
     buttons.append([InlineKeyboardButton("✍️ Вказати свій час", callback_data="rental_slot:CUSTOM")])
     buttons.append([InlineKeyboardButton("⬅️ Обрати іншу дату", callback_data="rental_back_date")])
+    if draft.get("_editing_single_field"):
+        buttons.append([InlineKeyboardButton("⬅️ Назад до перевірки даних", callback_data="rental_back_final_confirm")])
 
     text = (
         f"🕒 <b>КРОК 3 із 6 — БАЖАНИЙ ЧАС ПОДАЧІ НА {date_str}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Обране кільце посадки: <b>{pickup}</b>\n\n"
+        f"Обрана зупинка посадки: <b>{html.escape(str(pickup))}</b>\n\n"
         f"Оберіть бажаний час подачі ретро-вагона зі стандартних вікон або вкажіть власний час:"
     )
     if error_msg:
-        text = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
+        text = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
 
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
     return States.RENTAL_SELECT_SLOT
 
 
+async def _render_custom_time_prompt(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    error_msg: Optional[str] = None,
+) -> int:
+    text = (
+        "🕒 <b>ВКАЖІТЬ БАЖАНИЙ ЧАС ПОДАЧІ</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Введіть бажаний час повідомленням у форматі <code>ГГ:ХХ</code> (з <b>06:00</b> до <b>22:00</b>, наприклад: <code>15:30</code>):"
+    )
+    if error_msg:
+        text = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + text
+    keyboard = [[InlineKeyboardButton("⬅️ Назад до вибору слотів", callback_data="rental_back_slot")]]
+    await _send_or_edit(update, context, text, InlineKeyboardMarkup(keyboard))
+    return States.RENTAL_ENTER_CUSTOM_TIME
+
+
 async def rental_handle_slot_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
-    await query.answer()
     chosen = query.data.split(":", 1)[1]
     draft = _get_draft(context)
 
     if chosen == "CUSTOM":
-        text = (
-            "🕒 <b>ВКАЖІТЬ БАЖАНИЙ ЧАС ПОДАЧІ</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "Введіть бажаний час повідомленням у форматі <code>ГГ:ХХ</code> (наприклад, <code>15:00</code>):"
-        )
-        keyboard = [[InlineKeyboardButton("⬅️ Назад до вибору слотів", callback_data="rental_back_slot")]]
-        await _send_or_edit(update, context, text, InlineKeyboardMarkup(keyboard))
-        return States.RENTAL_ENTER_CUSTOM_TIME
+        await query.answer()
+        return await _render_custom_time_prompt(update, context)
 
-    draft["rental_time_slot"] = chosen
+    m_slot = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", chosen.strip())
+    if not m_slot:
+        await query.answer("⚠️ Некоректний час подачі.", show_alert=True)
+        return await _render_slot_selection(update, context)
+    h, m = int(m_slot.group(1)), int(m_slot.group(2))
+    if h < 6 or h > 22 or (h == 22 and m > 0):
+        await query.answer("⚠️ Дозволений час подачі: з 06:00 до 22:00.", show_alert=True)
+        return await _render_slot_selection(update, context)
+
+    await query.answer()
+    draft["rental_time_slot"] = f"{h:02d}:{m:02d}"
+    if draft.pop("_editing_single_field", False):
+        draft.pop("_edit_target_kind", None)
+        try:
+            _compute_draft_wialon_and_price(draft)
+        except Exception as exc:
+            logger.warning(f"Не вдалося перерахувати ціну після зміни дати/часу: {exc}")
+        return await _render_final_confirmation(update, context)
     return await _render_wialon_calculation_and_extras(update, context)
 
 
@@ -1490,9 +1624,10 @@ async def rental_handle_custom_time_input(update: Update, context: ContextTypes.
     except Exception:
         pass
 
-    match = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", raw_t)
+    norm_t = re.sub(r"[\.\s]+", ":", raw_t)
+    match = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", norm_t)
     if not match:
-        return await _render_slot_selection(
+        return await _render_custom_time_prompt(
             update,
             context,
             error_msg="Будь ласка, введіть коректний час у форматі ГГ:ХХ (наприклад: 15:30).",
@@ -1500,7 +1635,7 @@ async def rental_handle_custom_time_input(update: Update, context: ContextTypes.
 
     h, m = int(match.group(1)), int(match.group(2))
     if h < 6 or h > 22 or (h == 22 and m > 0):
-        return await _render_slot_selection(
+        return await _render_custom_time_prompt(
             update,
             context,
             error_msg="Оренда та подача трамвая можливі лише у дозволений час руху: з 06:00 до 22:00 (у зв'язку з комендантською годиною та нічним регламентом депо).",
@@ -1509,6 +1644,13 @@ async def rental_handle_custom_time_input(update: Update, context: ContextTypes.
     formatted_t = f"{h:02d}:{m:02d}"
     draft = _get_draft(context)
     draft["rental_time_slot"] = formatted_t
+    if draft.pop("_editing_single_field", False):
+        draft.pop("_edit_target_kind", None)
+        try:
+            _compute_draft_wialon_and_price(draft)
+        except Exception as exc:
+            logger.warning(f"Не вдалося перерахувати ціну після зміни часу: {exc}")
+        return await _render_final_confirmation(update, context)
     return await _render_wialon_calculation_and_extras(update, context)
 
 
@@ -1575,7 +1717,7 @@ async def _render_wialon_calculation_and_extras(
         await _send_or_edit(
             update,
             context,
-            f"⚠️ Не вдалося побудувати маршрут між обраними точками: {exc}\nСпробуйте обрати іншу комбінацію кілець.",
+            f"⚠️ Не вдалося побудувати маршрут між обраними точками: {html.escape(str(exc))}\nСпробуйте обрати іншу комбінацію кілець.",
             InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Обрати інший маршрут", callback_data="rental_back_rmode")]]),
         )
         return States.RENTAL_SELECT_ROUTE_MODE
@@ -1621,8 +1763,11 @@ async def _render_wialon_calculation_and_extras(
             ]
         )
 
-    buttons.append([InlineKeyboardButton("✅ Продовжити -> Вибір формату договору", callback_data="rental_extras_done")])
-    buttons.append([InlineKeyboardButton("⬅️ Змінити час або дату", callback_data="rental_back_slot")])
+    if draft.get("_editing_single_field"):
+        buttons.append([InlineKeyboardButton("✅ Зберегти доппослуги та повернутися", callback_data="rental_back_final_confirm")])
+    else:
+        buttons.append([InlineKeyboardButton("✅ Продовжити -> Вибір формату договору", callback_data="rental_extras_done")])
+        buttons.append([InlineKeyboardButton("⬅️ Змінити час або дату", callback_data="rental_back_slot")])
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
     return States.RENTAL_SELECT_EXTRAS
 
@@ -1648,14 +1793,15 @@ async def rental_prompt_signing_scenario(update: Update, context: ContextTypes.D
     if query:
         await query.answer()
 
+    draft = _get_draft(context)
     text = (
         "✍️ <b>КРОК 5 із 6 — ОБЕРІТЬ СПОСІБ ПІДПИСАННЯ ДОГОВОРУ</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "📱 <b>Варіант А — Електронний договір (Дія.Підпис / КЕП .p7s):</b>\n"
-        "• Ви підписуєте PDF-договір у додатку «Дія» або онлайн-сервісі «Вчасно» та завантажуєте підписаний файл (<code>.p7s</code> або PDF з КЕП) прямо в бот.\n\n"
-        "🏢 <b>Варіант Б — Паперовий договір в Управлінні КП:</b>\n"
-        "• Особисте підписання за адресою: <b>м. Одеса, вул. Водопровідна, 1</b> (пн–пт, 09:00–17:00);\n"
-        f"• ⏳ На підписання та завантаження скан-копії в розділі «📂 Діючі договори та замовлення» діє ліміт <b>{RENTAL_PAPER_LOCK_HOURS} годин</b>."
+        f"📱 <b>Варіант А — Електронний договір (Дія.Підпис / КЕП .p7s):</b>\n"
+        f"• Ви підписуєте PDF-договір у додатку «Дія» або онлайн-сервісі «Вчасно» та завантажуєте підписаний файл (<code>.p7s</code> або PDF з КЕП) прямо в бот (мін. за {RENTAL_MIN_DAYS_KEP} дні до рейсу).\n\n"
+        f"🏢 <b>Варіант Б — Паперовий договір в Управлінні КП:</b>\n"
+        f"• Особисте підписання за адресою: <b>м. Одеса, вул. Водопровідна, 1</b> (Пн–Пт, 08:00–17:00, мін. за {RENTAL_MIN_DAYS_PAPER} дні до рейсу).\n\n"
+        f"⏳ <i>Для обох форматів після погодження часу Депо діє ліміт <b>{RENTAL_PAPER_LOCK_HOURS} годин</b> на завантаження підписаного договору.</i>"
     )
     keyboard = [
         [
@@ -1670,8 +1816,11 @@ async def rental_prompt_signing_scenario(update: Update, context: ContextTypes.D
                 callback_data="rental_sign:paper",
             )
         ],
-        [InlineKeyboardButton("⬅️ Назад до калькуляції", callback_data="rental_back_extras")],
     ]
+    if draft.get("_editing_single_field"):
+        keyboard.append([InlineKeyboardButton("⬅️ Назад до перевірки даних", callback_data="rental_back_final_confirm")])
+    else:
+        keyboard.append([InlineKeyboardButton("⬅️ Назад до калькуляції", callback_data="rental_back_extras")])
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(keyboard))
     return States.RENTAL_SELECT_SIGNING_SCENARIO
 
@@ -1687,24 +1836,29 @@ async def rental_handle_signing_selected(update: Update, context: ContextTypes.D
             chosen_date = datetime.datetime.strptime(draft["rental_date"], "%d.%m.%Y").date()
             min_paper_date = datetime.date.today() + datetime.timedelta(days=RENTAL_MIN_DAYS_PAPER)
             if chosen_date < min_paper_date:
+                draft["_require_paper_min_days"] = True
                 warn_text = (
                     f"⚠️ <b>ПАПЕРОВИЙ ДОГОВІР ПОТРЕБУЄ ЩОНАЙМЕНШЕ {RENTAL_MIN_DAYS_PAPER} ДНІ ДО РЕЙСУ</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"Ви обрали дату поїздки <b>{draft['rental_date']}</b>, але для особистого підписання паперового договору в Управлінні КП «ОМЕТ» "
                     f"найближча допустима дата — <b>{min_paper_date.strftime('%d.%m.%Y')} (+{RENTAL_MIN_DAYS_PAPER} дні)</b>.\n\n"
-                    f"Оберіть електронне підписання (КЕП / Дія.Підпис доступне за 3 дні) або змініть дату поїздки:"
+                    f"Оберіть електронне підписання (КЕП / Дія.Підпис доступне за {RENTAL_MIN_DAYS_KEP} дні) або змініть дату поїздки:"
                 )
                 warn_kb = InlineKeyboardMarkup([
                     [InlineKeyboardButton("📱 Обрати електронний договір (Дія.Підпис / КЕП)", callback_data="rental_sign:kep")],
-                    [InlineKeyboardButton("📅 Обрати іншу дату (+4 дні)", callback_data="rental_back_date")],
-                    [InlineKeyboardButton("⬅️ Назад до калькуляції", callback_data="rental_back_extras")],
+                    [InlineKeyboardButton(f"📅 Обрати іншу дату (+{RENTAL_MIN_DAYS_PAPER} дні)", callback_data="rental_back_date")],
+                    [InlineKeyboardButton("⬅️ Назад", callback_data="rental_back_final_confirm" if draft.get("_editing_single_field") else "rental_back_extras")],
                 ])
                 await _send_or_edit(update, context, warn_text, warn_kb)
                 return States.RENTAL_SELECT_SIGNING_SCENARIO
         except ValueError:
             pass
 
+    draft.pop("_require_paper_min_days", None)
     draft["signing_scenario"] = scenario
+    if draft.pop("_editing_single_field", False):
+        draft.pop("_edit_target_kind", None)
+        return await _render_final_confirmation(update, context)
     return await _render_safety_briefing(update, context)
 
 
@@ -1715,7 +1869,7 @@ async def _render_safety_briefing(update: Update, context: ContextTypes.DEFAULT_
         "🛡️ <b>ОБОВ'ЯЗКОВИЙ ІНСТРУКТАЖ ІЗ ПОЖЕЖНОЇ, ЕЛЕКТРО- ТА ТЕХНІЧНОЇ БЕЗПЕКИ</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Перед формуванням Договору оренди Замовник зобов'язаний ознайомитися та погодитися з правилами безпеки КП «ОМЕТ»:\n\n"
-        "1️⃣ <b>Посадка та висадка пасажирів:</b> дозволяються виключно на погоджених розворотних кільцях після повної зупинки вагона та за командою водія.\n"
+        "1️⃣ <b>Посадка, висадка та стоянка:</b> посадка та висадка пасажирів здійснюються виключно на погоджених у маршрутному листі зупинках або розворотних кільцях після повної зупинки вагона за командою водія; тривала стоянка та фотозупинки проводяться лише на розворотних кільцях.\n"
         "2️⃣ <b>Пожежна та електробезпека:</b> у салоні категорично заборонено куріння (включно з вейпами/електронними сигаретами/IQOS), використання свічок, бенгальських вогнів, хлопавок, піротехніки та будь-якого відкритого вогню.\n"
         "3️⃣ <b>Безпека під час руху:</b> забороняється відволікати водія, заважати керуванню, висовуватися з вікон або дверей, самостійно відчиняти двері під час руху.\n"
         "4️⃣ <b>Санітарний стан та акустика:</b> у салоні заборонено смітити, розпивати міцні спиртні напої. Використання звукопідсилювальної апаратури має бути комфортним і не заважати керуванню вагоном.\n"
@@ -1729,6 +1883,7 @@ async def _render_safety_briefing(update: Update, context: ContextTypes.DEFAULT_
                 callback_data="rental_safety_accept",
             )
         ],
+        [InlineKeyboardButton("⬅️ Назад до формату договору", callback_data="rental_back_signing")],
         [InlineKeyboardButton("❌ Відхилити", callback_data="rental_hub")],
     ]
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(keyboard))
@@ -1775,7 +1930,7 @@ async def _render_individual_name_input(
         "(наприклад: <code>Перепелиця Олег Олександрович</code>):"
     )
     if error_msg:
-        prompt_text = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt_text
+        prompt_text = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt_text
 
     draft = _get_draft(context)
     keyboard = []
@@ -1799,6 +1954,19 @@ async def rental_handle_customer_type_selected(update: Update, context: ContextT
     if query:
         await query.answer()
         chosen_type = query.data.split(":", 1)[1]
+        prev_type = draft.get("customer_type")
+        if prev_type != chosen_type:
+            for stale_key in (
+                "company_name",
+                "user_passport",
+                "signer_name",
+                "signer_title",
+                "foundation_doc",
+                "user_tax_id",
+                "user_address",
+                "user_full_name",
+            ):
+                draft.pop(stale_key, None)
         draft["customer_type"] = chosen_type
 
     chosen = draft.get("customer_type", "individual")
@@ -1817,7 +1985,7 @@ async def _render_individual_phone_input(
     """Відображає запит на введення контактного номера телефону громадянина."""
     phone_prompt = "📞 Введіть Ваш <b>контактний номер телефону</b> (наприклад: <code>+380501234567</code>):"
     if error_msg:
-        phone_prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + phone_prompt
+        phone_prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + phone_prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -1900,7 +2068,7 @@ async def _render_individual_passport_input(
         "(наприклад: <code>паспорт КМ 123456, виданий Приморським РВ</code> або <code>ID-картка №001234567</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -1951,7 +2119,7 @@ async def _render_individual_address_input(
         "(наприклад: <code>65000, м. Одеса, вул. Канатна, 15, кв. 10</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2002,7 +2170,7 @@ async def _render_individual_tax_input(
         "Введіть Ваш реєстраційний номер облікової картки платника податків (рівно 10 цифр):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2064,7 +2232,7 @@ async def _render_fop_name_input(
         "(наприклад: <code>Коваленко Сергій Васильович</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2115,7 +2283,7 @@ async def _render_fop_tax_input(
         "Введіть <b>РНОКПП підприємця (10 цифр)</b> для зазначення в Договорі та Рахунку:"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2168,7 +2336,7 @@ async def _render_fop_address_input(
         "(наприклад: <code>65012, м. Одеса, вул. Рішельєвська, 28, кв. 4</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2219,7 +2387,7 @@ async def _render_fop_edr_input(
         "Оберіть стандартне формулювання для договору або введіть номер і дату виписки з ЄДР вручну:"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = [
@@ -2262,7 +2430,7 @@ async def _render_fop_phone_input(
     """Запитує контактний телефон ФОП."""
     prompt = "📞 Введіть <b>контактний номер телефону підприємця</b> (наприклад: <code>+380671234567</code>):"
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2315,7 +2483,7 @@ async def _render_legal_edrpou_input(
         "Введіть <b>код ЄДРПОУ організації</b> (рівно 8 цифр):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2368,7 +2536,7 @@ async def _render_legal_name_input(
         "(наприклад: <code>ТОВ «Одеський Туристичний Центр»</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2421,7 +2589,7 @@ async def _render_legal_address_input(
         "(наприклад: <code>вул. Водопровідна, 1, м. Одеса, 65007, IBAN UA..., в АБ «УКРГАЗБАНК», МФО 320478, ІПН ...</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2473,7 +2641,7 @@ async def _render_legal_signer_input(
         "(наприклад: <code>директор Коваленко Іван Іванович, діє на підставі Статуту</code>):"
     )
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = [
@@ -2520,7 +2688,7 @@ async def _render_legal_phone_input(
     """Запитує контактний номер телефону уповноваженої особи / секретаріату юрособи."""
     prompt = "📞 Введіть <b>контактний номер телефону</b> уповноваженої особи (наприклад: <code>+380487175400</code>):"
     if error_msg:
-        prompt = f"⚠️ <b>{error_msg}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
+        prompt = f"⚠️ <b>{html.escape(str(error_msg))}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + prompt
 
     draft = _get_draft(context)
     keyboard = []
@@ -2564,17 +2732,32 @@ async def rental_handle_back_to_final_confirm(update: Update, context: ContextTy
         await update.callback_query.answer()
     draft = _get_draft(context)
     draft.pop("_editing_single_field", None)
+    draft.pop("_edit_target_kind", None)
+    draft.pop("_require_paper_min_days", None)
     return await _render_final_confirmation(update, context)
 
 
 async def rental_handle_draft_edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Дозволяє відредагувати будь-яке окреме поле реквізитів прямо з екрану фінальної перевірки."""
+    """Дозволяє відредагувати будь-який параметр замовлення або реквізит прямо з екрану фінальної перевірки."""
     query = update.callback_query
     if query:
         await query.answer()
     field = query.data.split(":", 1)[1] if query and ":" in query.data else "name"
     draft = _get_draft(context)
     draft["_editing_single_field"] = True
+    draft["_edit_target_kind"] = field
+
+    if field == "wagon":
+        return await _render_wagon_selection(update, context)
+    if field == "route":
+        return await _render_route_dashboard(update, context)
+    if field == "datetime":
+        return await _render_date_selection(update, context)
+    if field == "extras":
+        return await _render_wialon_calculation_and_extras(update, context)
+    if field == "signing":
+        return await rental_prompt_signing_scenario(update, context)
+
     cust_type = draft.get("customer_type", "individual")
 
     if cust_type == "legal_entity":
@@ -2617,11 +2800,12 @@ async def rental_handle_draft_edit_field(update: Update, context: ContextTypes.D
 async def _render_final_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
     draft.pop("_editing_single_field", None)
+    draft.pop("_edit_target_kind", None)
     via_str = " ➡️ ".join(draft.get("via_loops") or []) or "прямий рейс"
     scenario_ua = (
-        "📱 Електронний договір (Дія.Підпис / КЕП)"
+        f"📱 Електронний договір (Дія.Підпис / КЕП — бронь {RENTAL_PAPER_LOCK_HOURS} год)"
         if draft.get("signing_scenario", "kep") == "kep"
-        else f"🏢 Паперовий в Управлінні КП (вул. Водопровідна, 1 — ліміт {RENTAL_PAPER_LOCK_HOURS} год)"
+        else f"🏢 Паперовий в Управлінні КП (вул. Водопровідна, 1 — бронь {RENTAL_PAPER_LOCK_HOURS} год)"
     )
 
     billable = int(draft.get("billable_minutes") or 60)
@@ -2634,10 +2818,10 @@ async def _render_final_confirmation(update: Update, context: ContextTypes.DEFAU
     edit_rows: List[List[InlineKeyboardButton]] = []
     if cust_type == "legal_entity":
         cust_summary = (
-            f"🏢 <b>Замовник (Юридична особа):</b> {draft.get('user_full_name', 'Замовник')}\n"
-            f"🔢 <b>Код ЄДРПОУ:</b> <code>{draft.get('user_tax_id', '—')}</code> | 📞 <b>Телефон:</b> {draft.get('user_phone', '—')}\n"
-            f"📍 <b>Реквізити та адреса:</b> {draft.get('user_address', '—')}\n"
-            f"✍️ <b>Підписант:</b> {draft.get('signer_name', draft.get('user_full_name', 'Керівник'))}\n"
+            f"🏢 <b>Замовник (Юридична особа):</b> {html.escape(str(draft.get('user_full_name') or 'Замовник'))}\n"
+            f"🔢 <b>Код ЄДРПОУ:</b> <code>{html.escape(str(draft.get('user_tax_id') or '—'))}</code> | 📞 <b>Телефон:</b> {html.escape(str(draft.get('user_phone') or '—'))}\n"
+            f"📍 <b>Реквізити та адреса:</b> {html.escape(str(draft.get('user_address') or '—'))}\n"
+            f"✍️ <b>Підписант:</b> {html.escape(str(draft.get('signer_name') or draft.get('user_full_name') or 'Керівник'))}\n"
         )
         edit_rows = [
             [
@@ -2655,10 +2839,10 @@ async def _render_final_confirmation(update: Update, context: ContextTypes.DEFAU
         ]
     elif cust_type == "fop":
         cust_summary = (
-            f"💼 <b>Замовник (ФОП):</b> {draft.get('user_full_name', 'Підприємець')}\n"
-            f"🪪 <b>РНОКПП (ІПН ФОП):</b> <code>{draft.get('user_tax_id', '—')}</code> | 📞 <b>Телефон:</b> {draft.get('user_phone', '—')}\n"
-            f"📍 <b>Податкова адреса:</b> {draft.get('user_address', '—')}\n"
-            f"📄 <b>Підстава:</b> {draft.get('foundation_doc', 'Виписка з ЄДР')}\n"
+            f"💼 <b>Замовник (ФОП):</b> {html.escape(str(draft.get('user_full_name') or 'Підприємець'))}\n"
+            f"🪪 <b>РНОКПП (ІПН ФОП):</b> <code>{html.escape(str(draft.get('user_tax_id') or '—'))}</code> | 📞 <b>Телефон:</b> {html.escape(str(draft.get('user_phone') or '—'))}\n"
+            f"📍 <b>Податкова адреса:</b> {html.escape(str(draft.get('user_address') or '—'))}\n"
+            f"📄 <b>Підстава:</b> {html.escape(str(draft.get('foundation_doc') or 'Виписка з ЄДР'))}\n"
         )
         edit_rows = [
             [
@@ -2675,11 +2859,11 @@ async def _render_final_confirmation(update: Update, context: ContextTypes.DEFAU
             ],
         ]
     else:
-        passp_label = draft.get("user_passport") or "—"
+        passp_label = html.escape(str(draft.get("user_passport") or "—"))
         cust_summary = (
-            f"👤 <b>Замовник (Фізична особа):</b> {draft.get('user_full_name', 'Громадянин')}\n"
-            f"📞 <b>Телефон:</b> {draft.get('user_phone', '—')} | 🪪 <b>РНОКПП:</b> <code>{draft.get('user_tax_id', '—')}</code>\n"
-            f"📍 <b>Адреса реєстрації:</b> {draft.get('user_address', '—')}\n"
+            f"👤 <b>Замовник (Фізична особа):</b> {html.escape(str(draft.get('user_full_name') or 'Громадянин'))}\n"
+            f"📞 <b>Телефон:</b> {html.escape(str(draft.get('user_phone') or '—'))} | 🪪 <b>РНОКПП:</b> <code>{html.escape(str(draft.get('user_tax_id') or '—'))}</code>\n"
+            f"📍 <b>Адреса реєстрації:</b> {html.escape(str(draft.get('user_address') or '—'))}\n"
             f"🪪 <b>Паспорт/ID:</b> {passp_label}\n"
         )
         edit_rows = [
@@ -2697,15 +2881,40 @@ async def _render_final_confirmation(update: Update, context: ContextTypes.DEFAU
             ],
         ]
 
-    wagon_label = draft.get("wagon_title") or "Ретро-трамвай МТВ-82"
-    r_date = draft.get("rental_date") or "узгоджується"
-    r_slot = draft.get("rental_time_slot") or "узгоджується"
-    p_stop = draft.get("pickup_stop") or "пл. Старосінна"
-    d_stop = draft.get("dropoff_stop") or "пл. Старосінна"
+    # Додаємо швидке редагування параметрів поїздки
+    edit_rows.extend([
+        [
+            InlineKeyboardButton("🚊 Змінити вагон", callback_data="rental_draft_edit:wagon"),
+            InlineKeyboardButton("🗺️ Змінити маршрут", callback_data="rental_draft_edit:route"),
+        ],
+        [
+            InlineKeyboardButton("📅 Змінити дату/час", callback_data="rental_draft_edit:datetime"),
+            InlineKeyboardButton("✨ Додаткові послуги", callback_data="rental_draft_edit:extras"),
+        ],
+        [
+            InlineKeyboardButton("✍️ Формат підписання договору", callback_data="rental_draft_edit:signing"),
+        ],
+    ])
+
+    wagon_label = html.escape(str(draft.get("wagon_title") or "Ретро-трамвай МТВ-82"))
+    r_date = html.escape(str(draft.get("rental_date") or "узгоджується"))
+    r_slot = html.escape(str(draft.get("rental_time_slot") or "узгоджується"))
+    p_stop = html.escape(str(draft.get("pickup_stop") or "пл. Старосінна"))
+    d_stop = html.escape(str(draft.get("dropoff_stop") or "пл. Старосінна"))
     t_dist = float(draft.get("total_distance_km") or 0.0)
     t_dur = int(draft.get("total_duration_min") or 60)
     t_price = float(draft.get("total_price_uah") or 0.0)
-    vat_amt = float(draft.get("vat_20_uah") or (t_price - round(t_price / 1.2, 2)))
+    _, vat_amt = compute_vat_breakdown(t_price)
+
+    extras_items = resolve_extra_services_items({"extra_services": draft.get("extra_services") or draft.get("selected_extras_titles") or []})
+    extras_price = float(draft.get("extras_price_uah") or 0.0)
+    if extras_items:
+        extras_summary_line = (
+            f"✨ <b>Додаткові послуги ({format_money_ua(extras_price)} грн):</b> "
+            f"{', '.join(html.escape(it['title']) for it in extras_items)}\n"
+        )
+    else:
+        extras_summary_line = "✨ <b>Додаткові послуги:</b> не обрано\n"
 
     text = (
         "📑 <b>ПЕРЕВІРКА ВВЕДЕНИХ ДАНИХ ТА ПІДТВЕРДЖЕННЯ ЗАЯВКИ</b>\n"
@@ -2715,14 +2924,15 @@ async def _render_final_confirmation(update: Update, context: ContextTypes.DEFAU
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"🚊 <b>Транспорт:</b> {wagon_label}\n"
         f"📅 <b>Бажана дата та час подачі:</b> <b>{r_date}</b> о <b>{r_slot}</b>\n"
-        f"🗺️ <b>Маршрут:</b> {p_stop} ➡️ [{via_str}] ➡️ {d_stop}\n"
+        f"🗺️ <b>Маршрут:</b> {p_stop} ➡️ [{html.escape(via_str)}] ➡️ {d_stop}\n"
         f"📏 <b>Пофазний баланс:</b> {t_dist:.2f} км | {t_dur} хв "
         f"(до оплати: {billable_label}{min_note})\n"
+        f"{extras_summary_line}"
         f"📝 <b>Формат договору:</b> {scenario_ua}\n"
         f"💳 <b>Загальна сума за договором:</b> <b>{format_money_ua(t_price)} грн</b> "
         f"(у т.ч. ПДВ 20%: {format_money_ua(vat_amt)} грн)\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "💡 <i>Якщо у реквізитах є помилка — натисніть відповідну кнопку «✏️ ...» нижче, щоб швидко виправити потрібне поле.</i>\n\n"
+        "💡 <i>Якщо потрібно щось змінити (реквізити, вагон, маршрут, дату або послуги) — скористайтеся кнопками нижче.</i>\n\n"
         "Після натискання кнопки підтвердження заявка буде передана в <b>Депо КП «ОМЕТ»</b> для погодження часу подачі вагона. "
         "Одразу після підтвердження часу бот автоматично надішле Вам Договір оренди та Рахунок-фактуру IBAN."
     )
@@ -2797,7 +3007,7 @@ async def rental_finalize_order(update: Update, context: ContextTypes.DEFAULT_TY
                 "via_loops": draft.get("via_loops", []),
                 "dropoff_stop": draft["dropoff_stop"],
                 "wait_minutes": draft.get("wait_minutes", 0),
-                "extra_services": draft.get("selected_extras_titles", []),
+                "extra_services": list(draft.get("extra_services") or []),
                 "distance_pull_out_km": draft["distance_pull_out_km"],
                 "distance_route_km": draft["distance_route_km"],
                 "distance_pull_in_km": draft["distance_pull_in_km"],
@@ -2876,10 +3086,12 @@ async def _send_order_pdf_package(
         "transport_type": order.transport_type,
         "wagon_type": order.wagon_type,
         "depot_code": order.depot_code,
+        "depot_base": order.depot_code,
         "pickup_stop": order.pickup_stop,
         "via_loops": via_loops,
         "dropoff_stop": order.dropoff_stop,
         "wait_minutes": order.wait_minutes,
+        "extra_services_json": getattr(order, "extra_services_json", "[]"),
         "distance_pull_out_km": order.distance_pull_out_km,
         "distance_route_km": order.distance_route_km,
         "distance_pull_in_km": order.distance_pull_in_km,
@@ -2897,15 +3109,18 @@ async def _send_order_pdf_package(
         "rental_time_slot": order.rental_time_slot,
     }
 
+    generated_paths: List[str] = []
+    official_num = format_official_contract_number(order.contract_number)
     try:
         contract_docx = generate_rental_contract_docx(order_dict)
         contract_pdf = generate_rental_contract_pdf(order_dict)
         invoice_pdf = generate_rental_iban_invoice_pdf(order_dict)
+        generated_paths.extend([contract_docx, contract_pdf, invoice_pdf])
 
         engine_w_type = "retro" if ("Ретро" in order.wagon_type or "МТВ" in order.wagon_type or "914" in order.wagon_type) else "standard"
         calc_out = calculate_rental_route(
             RentalCalculationInput(
-                order_id=order.contract_number,
+                order_id=official_num,
                 transport_type=order.transport_type,
                 wagon_type=engine_w_type,
                 depot_base=order.depot_code,
@@ -2920,15 +3135,16 @@ async def _send_order_pdf_package(
             )
         )
         route_pdf = generate_rental_route_sheet_pdf(calc_out, wagon_title=order.wagon_type)
+        generated_paths.append(route_pdf)
 
         del_file_kb = InlineKeyboardMarkup(
             [[InlineKeyboardButton("🗑️ Видалити цей файл", callback_data="rental_del_file")]]
         )
 
         for path_str, caption_str in [
-            (contract_pdf, f"📄 Договір оренди № {order.contract_number} (Adobe PDF)"),
-            (invoice_pdf, f"💳 Офіційний рахунок-фактура IBAN (Договір № {order.contract_number})"),
-            (route_pdf, f"🗺️ Маршрутний лист Служби руху КП «ОМЕТ» (№ {order.contract_number})"),
+            (contract_pdf, f"📄 Договір оренди № {official_num} (Adobe PDF)"),
+            (invoice_pdf, f"💳 Офіційний рахунок-фактура IBAN (Договір № {official_num})"),
+            (route_pdf, f"🗺️ Маршрутний лист Депо КП «ОМЕТ» (№ {official_num})"),
         ]:
             if os.path.exists(path_str):
                 with open(path_str, "rb") as f_doc:
@@ -2943,8 +3159,8 @@ async def _send_order_pdf_package(
         # Автоматично дублюємо проєкт Договору (PDF + редагований DOCX) у тему Юридичного відділу
         if send_to_legal_topic:
             for legal_doc_path, legal_doc_label in [
-                (contract_pdf, f"📄 Проєкт Договору № {order.contract_number} (PDF) — {order.user_full_name}"),
-                (contract_docx, f"📝 Редагований шаблон Договору № {order.contract_number} (DOCX) — для правок Юрвідділу"),
+                (contract_pdf, f"📄 Проєкт Договору № {official_num} (PDF) — {order.user_full_name}"),
+                (contract_docx, f"📝 Редагований шаблон Договору № {official_num} (DOCX) — для правок Юрвідділу"),
             ]:
                 if os.path.exists(legal_doc_path):
                     try:
@@ -2962,8 +3178,8 @@ async def _send_order_pdf_package(
 
         # Повідомлення для швидкої оплати (копіювання реквізитів в 1 клік)
         contract_d = order.created_at.strftime("%d.%m.%Y") if order.created_at else datetime.datetime.now().strftime("%d.%m.%Y")
-        purpose = build_nbu_iban_payment_purpose(order.contract_number, contract_d)
-        vat_val = order.total_price_uah / 6.0
+        purpose = build_nbu_iban_payment_purpose(order.contract_number, contract_d, wagon_type=order.wagon_type)
+        _, vat_val = compute_vat_breakdown(float(order.total_price_uah or 0.0))
 
         copy_text = (
             "💳 <b>РЕКВІЗИТИ ДЛЯ ОПЛАТИ IBAN (натисніть на поле для копіювання):</b>\n"
@@ -2972,8 +3188,8 @@ async def _send_order_pdf_package(
             f"• <b>Код ЄДРПОУ:</b>\n<code>{RENTAL_IBAN_EDRPOU}</code>\n\n"
             f"• <b>Рахунок IBAN:</b>\n<code>{RENTAL_IBAN_ACCOUNT}</code>\n\n"
             f"• <b>Сума до сплати (з ПДВ 20%):</b>\n<code>{order.total_price_uah:.2f}</code> грн "
-            f"<i>(у т.ч. ПДВ 20%: {vat_val:.2f} грн)</i>\n\n"
-            f"• <b>Призначення платежу:</b>\n<code>{purpose}</code>\n"
+            f"<i>(у т.ч. ПДВ 20%: {format_money_ua(vat_val)} грн)</i>\n\n"
+            f"• <b>Призначення платежу:</b>\n<code>{html.escape(purpose)}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "📱 <i>Порада: скопіюйте IBAN та призначення платежу одним дотиком для швидкої оплати у додатку Вашого банку.</i>"
         )
@@ -2985,6 +3201,13 @@ async def _send_order_pdf_package(
 
     except Exception as exc:
         logger.error(f"Помилка генерації/відправки пакета документів для замовлення #{order.id}: {exc}")
+    finally:
+        for tmp_p in generated_paths:
+            try:
+                if tmp_p and os.path.exists(tmp_p):
+                    os.remove(tmp_p)
+            except Exception:
+                pass
 
 
 async def rental_handle_delete_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3072,8 +3295,8 @@ async def show_my_rental_contracts(update: Update, context: ContextTypes.DEFAULT
                 rem_m = int((rem_sec % 3600) // 60)
                 timer_str = f" | ⏳ залишилось {rem_h} год {rem_m} хв"
         text += (
-            f"• <b>Договір № {o.contract_number}</b> ({o.wagon_type})\n"
-            f"  📅 {o.rental_date} ({o.rental_time_slot or 'очікує слоту'}) | 💰 {o.total_price_uah:.2f} грн\n"
+            f"• <b>Договір № {o.contract_number}</b> ({html.escape(str(o.wagon_type))})\n"
+            f"  📅 {o.rental_date} ({o.rental_time_slot or 'очікує слоту'}) | 💰 {format_money_ua(o.total_price_uah)} грн\n"
             f"  Статус: {STATUS_LABELS_UA.get(o.status, o.status)}{timer_str}\n\n"
         )
         buttons.append(
@@ -3090,17 +3313,154 @@ async def show_my_rental_contracts(update: Update, context: ContextTypes.DEFAULT
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
 
 
+_CLIENT_CANCELLABLE_STATUSES = (
+    "pending_depot_time",
+    "pending_slots",
+    "awaiting_slot_choice",
+    "awaiting_signature",
+    "revision_requested",
+)
+
+_ALLOWED_UPLOAD_EXTENSIONS = {
+    ".pdf", ".p7s", ".jpg", ".jpeg", ".png", ".webp", ".doc", ".docx", ".heic", ".tif", ".tiff",
+}
+_MAX_UPLOAD_FILE_SIZE_BYTES = 19 * 1024 * 1024
+
+
+async def rental_exit_upload_to_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Коректно виходить із rental_upload_conv при переході до списку договорів (усуває C-01 пастку станів)."""
+    context.user_data.pop("rental_upload_target", None)
+    context.user_data.pop("rental_fix_target", None)
+    await show_my_rental_contracts(update, context)
+    return ConversationHandler.END
+
+
+async def rental_exit_upload_to_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Коректно виходить із rental_upload_conv при скасуванні завантаження/редагування (усуває C-01)."""
+    context.user_data.pop("rental_upload_target", None)
+    context.user_data.pop("rental_fix_target", None)
+    await show_rental_contract_detail(update, context)
+    return ConversationHandler.END
+
+
+async def rental_handle_stale_upload_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Глобальний fallback для застарілих кнопок завершення/очищення завантаження після перезапуску бота."""
+    query = update.callback_query
+    if query:
+        await query.answer(
+            "⏳ Сесію завантаження завершено або бот було оновлено. Відкрийте договір і натисніть кнопку завантаження ще раз.",
+            show_alert=True,
+        )
+
+
+async def rental_client_cancel_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Екран підтвердження скасування власної неоплаченої заявки клієнтом (усуває C-02)."""
+    query = update.callback_query
+    if not query:
+        return
+    try:
+        order_id = int(query.data.split(":")[1])
+    except Exception:
+        await query.answer("Некоректний ідентифікатор.", show_alert=True)
+        return
+    order = await db.get_rental_order(order_id)
+    if not order or order.user_id != update.effective_user.id:
+        await query.answer("Замовлення не знайдено.", show_alert=True)
+        return
+    if order.status not in _CLIENT_CANCELLABLE_STATUSES or order.accounting_approved_by or order.legal_approved_by:
+        await query.answer(
+            "⛔ Самостійне скасування можливе лише до підписання Директором та оплати. Зверніться до Інформаційного центру КП «ОМЕТ».",
+            show_alert=True,
+        )
+        return
+    await query.answer()
+    text = (
+        f"⚠️ <b>ПІДТВЕРДЖЕННЯ СКАСУВАННЯ ЗАЯВКИ № {order.contract_number}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🚊 <b>Транспорт:</b> {html.escape(str(order.wagon_type))}\n"
+        f"📅 <b>Дата та час:</b> {order.rental_date} о {order.rental_time_slot or 'узгоджується'}\n"
+        f"💰 <b>Сума:</b> {format_money_ua(order.total_price_uah)} грн\n\n"
+        f"Ви дійсно бажаєте скасувати цю заявку та звільнити часовий слот?"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Так, скасувати заявку", callback_data=f"rental_client_cancel_confirm:{order.id}")],
+        [InlineKeyboardButton("⬅️ Ні, повернутися до договору", callback_data=f"rental_contract_view:{order.id}")],
+    ])
+    await _send_or_edit(update, context, text, kb)
+
+
+async def rental_client_cancel_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Виконує скасування власної неоплаченої заявки клієнтом, звільняє слот та оновлює штабні картки."""
+    query = update.callback_query
+    if not query:
+        return
+    try:
+        order_id = int(query.data.split(":")[1])
+    except Exception:
+        await query.answer("Некоректний ідентифікатор.", show_alert=True)
+        return
+    order = await db.get_rental_order(order_id)
+    if not order or order.user_id != update.effective_user.id:
+        await query.answer("Замовлення не знайдено.", show_alert=True)
+        return
+    if order.status not in _CLIENT_CANCELLABLE_STATUSES or order.accounting_approved_by or order.legal_approved_by:
+        await query.answer("⛔ Цю заявку вже неможливо скасувати самостійно.", show_alert=True)
+        return
+
+    await db.update_rental_order_fields(order.id, {"status": "cancelled"})
+    await db.release_rental_slot_by_order(order.id)
+    await db.add_rental_audit_log(
+        order_id=order.id,
+        actor_id=order.user_id,
+        actor_name=order.user_full_name,
+        actor_role="Клієнт",
+        action="CLIENT_CANCELLED",
+        details=f"Клієнт самостійно скасував заявку №{order.contract_number}. Слот звільнено.",
+    )
+    await post_or_update_staff_order_card(context, order.id)
+    try:
+        await send_to_staff_topic(
+            context,
+            "depot",
+            (
+                f"🚫 <b>Клієнт скасував заявку № {order.contract_number}</b>\n"
+                f"Замовник: {html.escape(str(order.company_name or order.user_full_name))}\n"
+                f"Дата та час: <b>{order.rental_date} о {order.rental_time_slot or '—'}</b> — слот звільнено."
+            ),
+        )
+    except Exception:
+        pass
+
+    await query.answer("✅ Заявку скасовано, слот звільнено.")
+    await _send_or_edit(
+        update,
+        context,
+        f"🚫 <b>Заявку № {order.contract_number} успішно скасовано.</b>\n"
+        f"Часовий слот ({order.rental_date} {order.rental_time_slot or ''}) звільнено. Ви можете оформити нову заявку у будь-який зручний час.",
+        InlineKeyboardMarkup([
+            [InlineKeyboardButton("🚋 Оформити нову заявку", callback_data="rental_start_wizard")],
+            [InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")],
+            [InlineKeyboardButton("🏠 Головне меню", callback_data="main_menu")],
+        ]),
+    )
+
+
 async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Детальна картка конкретного договору в кабінеті клієнта."""
     query = update.callback_query
-    if query:
-        await query.answer()
-    order_id = int(query.data.split(":")[1])
+    try:
+        order_id = int(query.data.split(":")[1])
+    except Exception:
+        if query:
+            await query.answer("Некоректний ідентифікатор договору.", show_alert=True)
+        return
     order = await db.get_rental_order(order_id)
     if not order or order.user_id != update.effective_user.id:
         if query:
             await query.answer("Договір не знайдено.", show_alert=True)
         return
+    if query:
+        await query.answer()
 
     via_loops: List[str] = []
     try:
@@ -3108,6 +3468,17 @@ async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFA
     except Exception:
         via_loops = []
     via_str = " ➡️ ".join(via_loops) if via_loops else "прямий рейс"
+
+    extras_items = resolve_extra_services_items({"extra_services_json": getattr(order, "extra_services_json", "[]")})
+    extras_price = float(getattr(order, "extras_price_uah", 0.0) or 0.0)
+    extras_block = ""
+    if extras_items:
+        extras_block = (
+            f"✨ <b>Додаткові послуги ({format_money_ua(extras_price)} грн):</b> "
+            f"{', '.join(html.escape(it['title']) for it in extras_items)}\n"
+        )
+    elif extras_price > 0:
+        extras_block = f"✨ <b>Додаткові послуги:</b> {format_money_ua(extras_price)} грн\n"
 
     is_stage_1 = (
         order.status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice")
@@ -3139,11 +3510,12 @@ async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFA
             f"📄 <b>ЗАЯВКА ЗА ДОГОВОРОМ № {order.contract_number}</b>\n"
             f"Статус: <b>{STATUS_LABELS_UA.get(order.status, order.status)}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🚊 <b>Транспорт:</b> {order.wagon_type} (Депо: {order.depot_code})\n"
+            f"🚊 <b>Транспорт:</b> {html.escape(str(order.wagon_type))} (Депо: {html.escape(str(order.depot_code))})\n"
             f"📅 <b>Запитана дата та час:</b> {order.rental_date} о <b>{order.rental_time_slot or 'очікує вибору'}</b>\n"
-            f"🗺️ <b>Маршрут:</b> {order.pickup_stop} ➡️ [{via_str}] ➡️ {order.dropoff_stop}\n"
+            f"🗺️ <b>Маршрут:</b> {html.escape(str(order.pickup_stop))} ➡️ [{html.escape(via_str)}] ➡️ {html.escape(str(order.dropoff_stop))}\n"
             f"📏 <b>Тривалість та пробіг:</b> {order.total_duration_min} хв | {order.total_distance_km:.2f} км\n"
-            f"💰 <b>Розрахована сума:</b> <b>{order.total_price_uah:.2f} грн</b> (з ПДВ 20%)\n"
+            f"{extras_block}"
+            f"💰 <b>Розрахована сума:</b> <b>{format_money_ua(order.total_price_uah)} грн</b> (з ПДВ 20%)\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{stage_note}"
         )
@@ -3156,6 +3528,7 @@ async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFA
                         callback_data=f"rental_pick_order_slot:{order.id}:{sl}",
                     )
                 ])
+        buttons.append([InlineKeyboardButton("🚫 Скасувати заявку", callback_data=f"rental_client_cancel_ask:{order.id}")])
         buttons.append([InlineKeyboardButton("⬅️ До списку договорів", callback_data="rental_my_contracts")])
         await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
         return
@@ -3163,7 +3536,9 @@ async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFA
     purpose = build_nbu_iban_payment_purpose(
         order.contract_number,
         order.created_at.strftime("%d.%m.%Y") if order.created_at else datetime.datetime.now().strftime("%d.%m.%Y"),
+        wagon_type=order.wagon_type,
     )
+    _, vat_val = compute_vat_breakdown(float(order.total_price_uah or 0.0))
 
     deadline_info = ""
     if order.status == "awaiting_signature" and order.slot_lock_expires_at:
@@ -3175,42 +3550,45 @@ async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFA
     vehicle_info = ""
     if order.assigned_board_number:
         vehicle_info = (
-            f"\n🚋 <b>Призначений борт:</b> № {order.assigned_board_number} | "
-            f"Водій: {order.assigned_driver_name or '—'} ({order.assigned_driver_phone or '—'})\n"
+            f"\n🚋 <b>Призначений борт:</b> № {html.escape(str(order.assigned_board_number))} | "
+            f"Водій: {html.escape(str(order.assigned_driver_name or '—'))} ({html.escape(str(order.assigned_driver_phone or '—'))})\n"
         )
 
     text = (
         f"📄 <b>ДОГОВІР ОРЕНДИ № {order.contract_number}</b>\n"
         f"Статус: <b>{STATUS_LABELS_UA.get(order.status, order.status)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🚊 <b>Транспорт:</b> {order.wagon_type} (Депо: {order.depot_code})\n"
+        f"🚊 <b>Транспорт:</b> {html.escape(str(order.wagon_type))} (Депо: {html.escape(str(order.depot_code))})\n"
         f"📅 <b>Узгоджена дата та час подачі:</b> {order.rental_date} о <b>{order.rental_time_slot or '—'}</b>\n"
-        f"🗺️ <b>Маршрут:</b> {order.pickup_stop} ➡️ [{via_str}] ➡️ {order.dropoff_stop}\n"
-        f"📏 <b>Кілометраж та час:</b> {order.total_distance_km:.2f} км ({order.total_duration_min} хв)"
+        f"🗺️ <b>Маршрут:</b> {html.escape(str(order.pickup_stop))} ➡️ [{html.escape(via_str)}] ➡️ {html.escape(str(order.dropoff_stop))}\n"
+        f"📏 <b>Кілометраж та час:</b> {order.total_distance_km:.2f} км ({order.total_duration_min} хв)\n"
+        f"{extras_block}"
         f"{deadline_info}{vehicle_info}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💳 <b>РЕКВІЗИТИ ОПЛАТИ IBAN (З ПДВ 20%):</b>\n"
         f"• Отримувач: <code>{RENTAL_IBAN_COMPANY_NAME}</code>\n"
         f"• ЄДРПОУ: <code>{RENTAL_IBAN_EDRPOU}</code>\n"
         f"• Рахунок IBAN: <code>{RENTAL_IBAN_ACCOUNT}</code>\n"
-        f"• Сума до сплати: <b>{order.total_price_uah:.2f} грн</b> (у т.ч. ПДВ 20%: {order.total_price_uah / 6.0:.2f} грн)\n"
-        f"• Призначення платежу:\n<code>{purpose}</code>"
+        f"• Сума до сплати: <b>{format_money_ua(order.total_price_uah)} грн</b> (у т.ч. ПДВ 20%: {format_money_ua(vat_val)} грн)\n"
+        f"• Призначення платежу:\n<code>{html.escape(purpose)}</code>"
     )
 
-    buttons = [
-        [
-            InlineKeyboardButton(
-                "📤 Завантажити підписаний договір (1 або декілька файлів)",
-                callback_data=f"rental_upload_signed:{order.id}",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "💳 Завантажити квитанцію оплати IBAN",
-                callback_data=f"rental_upload_payment:{order.id}",
-            )
-        ],
-    ]
+    buttons = []
+    if order.status not in ("cancelled", "expired_36h", "completed"):
+        if not order.legal_approved_by:
+            buttons.append([
+                InlineKeyboardButton(
+                    "📤 Завантажити підписаний договір (1 або декілька файлів)",
+                    callback_data=f"rental_upload_signed:{order.id}",
+                )
+            ])
+        if not order.accounting_approved_by:
+            buttons.append([
+                InlineKeyboardButton(
+                    "💳 Завантажити квитанцію оплати IBAN",
+                    callback_data=f"rental_upload_payment:{order.id}",
+                )
+            ])
     if not order.legal_approved_by and order.status not in ("cancelled", "expired_36h", "completed"):
         buttons.append(
             [
@@ -3220,17 +3598,18 @@ async def show_rental_contract_detail(update: Update, context: ContextTypes.DEFA
                 )
             ]
         )
-    buttons.extend(
-        [
+    if order.status not in ("cancelled", "expired_36h"):
+        buttons.append(
             [
                 InlineKeyboardButton(
                     "📥 Отримати мої документи повторно (PDF)",
                     callback_data=f"rental_resend_docs:{order.id}",
                 )
-            ],
-            [InlineKeyboardButton("⬅️ До списку договорів", callback_data="rental_my_contracts")],
-        ]
-    )
+            ]
+        )
+    if order.status in _CLIENT_CANCELLABLE_STATUSES and not order.accounting_approved_by and not order.legal_approved_by:
+        buttons.append([InlineKeyboardButton("🚫 Скасувати заявку", callback_data=f"rental_client_cancel_ask:{order.id}")])
+    buttons.append([InlineKeyboardButton("⬅️ До списку договорів", callback_data="rental_my_contracts")])
     await _send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
 
 
@@ -3272,39 +3651,23 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
         )
         return
 
-    locked = await db.lock_rental_slot(
-        rental_date=order.rental_date,
-        slot_time=slot_time,
-        transport_type=order.transport_type,
-        order_id=order.id,
-    )
-    if not locked:
-        await query.answer(
-            "⚠️ На жаль, цей часовий слот уже зайнято. Оберіть інший запропонований час або зверніться до диспетчера.",
-            show_alert=True,
-        )
-        return
-
+    # Перерахунок тривалості та вартості під новий обраний час подачі для 100% збігу з Маршрутним листом
     now_dt = datetime.datetime.now()
     lock_hours = RENTAL_PAPER_LOCK_HOURS
     expires_at = now_dt + datetime.timedelta(hours=lock_hours)
 
-    # Перерахунок тривалості та вартості під новий обраний час подачі для 100% збігу з Маршрутним листом
-    update_fields: Dict[str, Any] = {
-        "rental_time_slot": slot_time,
+    extra_calc_updates: Dict[str, Any] = {
         "depot_time_approved_by": f"Узгоджено клієнтом ({slot_time})",
         "depot_time_approved_at": now_dt,
         "traffic_approved_by": f"Узгоджено клієнтом ({slot_time})",
         "traffic_approved_at": now_dt,
-        "slot_lock_expires_at": expires_at,
-        "status": "awaiting_signature",
     }
     try:
         via_loops = json.loads(order.via_loops_json or "[]")
         engine_w_type = "retro" if ("Ретро" in order.wagon_type or "МТВ" in order.wagon_type or "914" in order.wagon_type) else "standard"
         recalc = calculate_rental_route(
             RentalCalculationInput(
-                order_id=order.contract_number,
+                order_id=format_official_contract_number(order.contract_number),
                 transport_type=order.transport_type,
                 wagon_type=engine_w_type,
                 depot_base=order.depot_code,
@@ -3318,7 +3681,7 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
                 departure_time=slot_time,
             )
         )
-        w_key = "open_914" if "914" in (order.wagon_type or "") else "retro_mtv"
+        w_key = "retro_914" if "914" in (order.wagon_type or "") else "retro_mtv"
         price_bd = calculate_rental_price_breakdown(
             RentalPriceInput(
                 wagon_key=w_key,
@@ -3330,7 +3693,7 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
         )
         extras_keep = float(order.extras_price_uah or 0.0)
         new_total = round(price_bd.time_price_uah + extras_keep, 2)
-        update_fields.update({
+        extra_calc_updates.update({
             "duration_pull_out_min": recalc.phase_1_dispatch.motion_minutes,
             "duration_route_min": recalc.phase_2_rental.motion_minutes,
             "duration_pull_in_min": recalc.phase_3_return.motion_minutes,
@@ -3341,7 +3704,45 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
     except Exception as recalc_err:
         logger.warning(f"Не вдалося перерахувати маршрут при зміні часу слоту {order.id}: {recalc_err}")
 
-    updated = await db.update_rental_order_fields(order.id, update_fields)
+    # Атомарно перехоплюємо перехід awaiting_slot_choice -> awaiting_signature (захист від подвійного тапу!)
+    updated = await db.claim_rental_order_slot_choice(
+        order_id=order.id,
+        chosen_slot=slot_time,
+        slot_lock_expires_at=expires_at,
+        extra_updates=extra_calc_updates,
+    )
+    if not updated:
+        await query.answer(
+            "⏳ Час для цієї заявки щойно було зафіксовано. Перевірте документи вище або у кабінеті.",
+            show_alert=True,
+        )
+        return
+
+    # Звільняємо будь-який попередній слот цього замовлення перед бронюванням обраного
+    await db.release_rental_slot_by_order(order.id)
+    locked = await db.lock_rental_slot(
+        rental_date=order.rental_date,
+        slot_time=slot_time,
+        transport_type=order.transport_type,
+        order_id=order.id,
+    )
+    if not locked:
+        # Відкат статусу назад, якщо слот щойно перехопив інший клієнт
+        await db.update_rental_order_fields(
+            order.id,
+            {
+                "status": "awaiting_slot_choice",
+                "depot_time_approved_by": None,
+                "depot_time_approved_at": None,
+                "slot_lock_expires_at": None,
+            },
+        )
+        await query.answer(
+            "⚠️ На жаль, цей часовий слот уже зайнято. Оберіть інший запропонований час або зверніться до диспетчера.",
+            show_alert=True,
+        )
+        return
+
     await db.add_rental_audit_log(
         order_id=order.id,
         actor_id=order.user_id,
@@ -3357,7 +3758,7 @@ async def handle_client_pick_order_slot(update: Update, context: ContextTypes.DE
             "depot",
             (
                 f"✅ <b>Клієнт погодився на запропонований час подачі!</b>\n"
-                f"Договір: <b>№ {order.contract_number}</b> ({order.company_name or order.user_full_name})\n"
+                f"Договір: <b>№ {order.contract_number}</b> ({html.escape(str(order.company_name or order.user_full_name))})\n"
                 f"Обраний час подачі: <b>{order.rental_date} о {slot_time}</b>.\n"
                 f"Договір та рахунок автоматично надіслано клієнту."
             ),
@@ -3423,8 +3824,21 @@ async def rental_start_upload_document(update: Update, context: ContextTypes.DEF
         )
         return ConversationHandler.END
 
-    await query.answer()
     upload_kind = "signed_contract" if action == "rental_upload_signed" else "payment_receipt"
+    if upload_kind == "signed_contract" and order.legal_approved_by:
+        await query.answer(
+            "✅ Договір уже підписано Директором КП «ОМЕТ» — повторне завантаження заблоковано.",
+            show_alert=True,
+        )
+        return ConversationHandler.END
+    if upload_kind == "payment_receipt" and order.accounting_approved_by:
+        await query.answer(
+            "✅ Оплату IBAN за цим договором уже підтверджено Бухгалтерією.",
+            show_alert=True,
+        )
+        return ConversationHandler.END
+
+    await query.answer()
     context.user_data["rental_upload_target"] = {
         "order_id": order.id,
         "kind": upload_kind,
@@ -3435,7 +3849,7 @@ async def rental_start_upload_document(update: Update, context: ContextTypes.DEF
         prompt_text = (
             f"📤 <b>ЗАВАНТАЖЕННЯ ПІДПИСАНОГО ДОГОВОРУ № {order.contract_number}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"Ви можете надіслати <b>1 або декілька файлів/фото поспіль</b>:\n"
+            f"Ви можете надіслати <b>1 або декілька файлів/фото поспіль</b> (до 19 МБ кожен):\n"
             f"• Для електронного підпису (Дія.Підпис / КЕП): файл(и) <code>.p7s</code> або підписаний <code>.pdf</code>\n"
             f"• Для паперового договору: скан-копію або фото кожної сторінки договору.\n\n"
             f"📎 <i>Після завантаження всіх файлів натисніть кнопку <b>«✅ Завершити завантаження та надіслати»</b>.</i>"
@@ -3444,7 +3858,7 @@ async def rental_start_upload_document(update: Update, context: ContextTypes.DEF
         prompt_text = (
             f"💳 <b>ЗАВАНТАЖЕННЯ КВИТАНЦІЇ ОПЛАТИ IBAN ЗА ДОГОВОРОМ № {order.contract_number}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"Надішліть 1 або декілька файлів (PDF-квитанцію або скріншот оплати на суму <b>{order.total_price_uah:.2f} грн</b>).\n\n"
+            f"Надішліть 1 або декілька файлів (PDF-квитанцію або скріншот оплати на суму <b>{format_money_ua(order.total_price_uah)} грн</b>, до 19 МБ).\n\n"
             f"📎 <i>Після додавання файлу(ів) натисніть кнопку <b>«✅ Завершити завантаження та надіслати»</b>.</i>"
         )
 
@@ -3515,6 +3929,7 @@ async def rental_receive_uploaded_document(update: Update, context: ContextTypes
                 )
             ],
             [InlineKeyboardButton("🔄 Очистити список і додати заново", callback_data=f"rental_upload_clear:{order.id}")],
+            [InlineKeyboardButton("⬅️ Скасувати завантаження", callback_data=f"rental_contract_view:{order.id}")],
         ])
         await _send_or_edit(
             update,
@@ -3531,8 +3946,47 @@ async def rental_receive_uploaded_document(update: Update, context: ContextTypes
     is_photo = False
 
     if msg.document:
+        f_size = int(getattr(msg.document, "file_size", 0) or 0)
+        if f_size > _MAX_UPLOAD_FILE_SIZE_BYTES:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            kb_err = []
+            if files_batch:
+                kb_err.append([InlineKeyboardButton(f"✅ Завершити завантаження ({len(files_batch)} ф.)", callback_data=f"rental_upload_finish:{order.id}")])
+            kb_err.append([InlineKeyboardButton("⬅️ Скасувати завантаження", callback_data=f"rental_contract_view:{order.id}")])
+            await _send_or_edit(
+                update,
+                context,
+                "⚠️ <b>Файл перевищує ліміт 19 МБ.</b>\nБудь ласка, стисніть файл або надішліть його як фото/PDF меншого розміру.",
+                InlineKeyboardMarkup(kb_err),
+            )
+            return States.RENTAL_UPLOAD_SIGNED_DOC
+
+        raw_doc_name = msg.document.file_name or file_name
+        safe_doc_name = sanitize_safe_filename(raw_doc_name)
+        ext = Path(safe_doc_name).suffix.lower()
+        if ext and ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            kb_ext = []
+            if files_batch:
+                kb_ext.append([InlineKeyboardButton(f"✅ Завершити завантаження ({len(files_batch)} ф.)", callback_data=f"rental_upload_finish:{order.id}")])
+            kb_ext.append([InlineKeyboardButton("⬅️ Скасувати завантаження", callback_data=f"rental_contract_view:{order.id}")])
+            await _send_or_edit(
+                update,
+                context,
+                f"⚠️ <b>Недопустимий формат файлу (<code>{html.escape(ext)}</code>).</b>\n"
+                "Дозволені формати: <code>.pdf</code>, <code>.p7s</code>, <code>.jpg</code>, <code>.png</code>, <code>.doc</code>, <code>.docx</code>.",
+                InlineKeyboardMarkup(kb_ext),
+            )
+            return States.RENTAL_UPLOAD_SIGNED_DOC
+
         file_id = msg.document.file_id
-        file_name = msg.document.file_name or file_name
+        file_name = safe_doc_name
     elif msg.photo:
         file_id = msg.photo[-1].file_id
         file_name = f"Scan_{order.contract_number}_page_{idx_next}.jpg"
@@ -3566,7 +4020,7 @@ async def rental_receive_uploaded_document(update: Update, context: ContextTypes
     })
 
     files_list_str = "\n".join(
-        f"   {i}. <code>{item['file_name']}</code>"
+        f"   {i}. <code>{html.escape(str(item['file_name']))}</code>"
         for i, item in enumerate(files_batch, start=1)
     )
     doc_type_ua = "Підписаний договір" if kind == "signed_contract" else "Квитанція про оплату"
@@ -3601,13 +4055,14 @@ async def rental_receive_uploaded_document(update: Update, context: ContextTypes
 
 async def rental_finish_upload_batch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """
-    Завершує пакетне завантаження файлів клієнта:
-    - Для підписаного договору: ЛИШЕ ТЕПЕР створює картку та надсилає всі файли у тему Юридичного відділу ('legal').
-    - Для квитанції про оплату: ЛИШЕ ТЕПЕР створює картку та надсилає всі файли у тему Бухгалтерії ('accounting').
+    Завершує пакетне завантаження файлів клієнта (з миттєвим lock від подвійного кліку,
+    відправкою ВСІХ файлів на email Юрвідділу з очисткою та екрануванням HTML).
     """
     query = update.callback_query
-    if query:
-        await query.answer("Відправляємо файли у відповідний підрозділ КП «ОМЕТ»...")
+    if context.user_data.get("_rental_upload_submitting"):
+        if query:
+            await query.answer("⏳ Файли вже надсилаються, зачекайте кілька секунд...", show_alert=False)
+        return States.RENTAL_UPLOAD_SIGNED_DOC
 
     target = context.user_data.get("rental_upload_target")
     if not target or not target.get("files"):
@@ -3617,36 +4072,146 @@ async def rental_finish_upload_batch(update: Update, context: ContextTypes.DEFAU
 
     order_id = int(target["order_id"])
     kind = target["kind"]
-    files_batch: List[Dict[str, Any]] = target["files"]
+    files_batch: List[Dict[str, Any]] = list(target["files"])
     order = await db.get_rental_order(order_id)
-    if not order:
+    if not order or (update.effective_user and order.user_id != update.effective_user.id):
         context.user_data.pop("rental_upload_target", None)
+        if query:
+            await query.answer("Договір не знайдено.", show_alert=True)
         return ConversationHandler.END
     if order.status in ("cancelled", "expired_36h", "completed"):
         context.user_data.pop("rental_upload_target", None)
         if query:
             await query.answer("🚫 Заявку вже скасовано або закрито. Завантаження скасовано.", show_alert=True)
         return ConversationHandler.END
+    if kind == "signed_contract" and order.legal_approved_by:
+        context.user_data.pop("rental_upload_target", None)
+        if query:
+            await query.answer("✅ Договір уже підписано Директором КП «ОМЕТ».", show_alert=True)
+        return ConversationHandler.END
+    if kind == "payment_receipt" and order.accounting_approved_by:
+        context.user_data.pop("rental_upload_target", None)
+        if query:
+            await query.answer("✅ Оплату вже підтверджено Бухгалтерією.", show_alert=True)
+        return ConversationHandler.END
 
-    first_file = files_batch[0]
-    file_id = first_file["file_id"]
-    file_name = first_file["file_name"]
-    all_names_str = ", ".join(f["file_name"] for f in files_batch)
-    staff_chat_id = order.staff_chat_id or get_active_staff_chat_id()
+    context.user_data["_rental_upload_submitting"] = True
+    context.user_data.pop("rental_upload_target", None)
+    if query:
+        await query.answer("Відправляємо файли у відповідний підрозділ КП «ОМЕТ»...")
 
-    if kind == "signed_contract":
-        new_status = (
-            "signed_uploaded"
-            if order.status in ("awaiting_signature", "pending_slots", "awaiting_slot_choice", "revision_requested")
-            else order.status
-        )
+    try:
+        first_file = files_batch[0]
+        file_id = first_file["file_id"]
+        file_name = first_file["file_name"]
+        all_names_str = ", ".join(f["file_name"] for f in files_batch)
+        staff_chat_id = order.staff_chat_id or get_active_staff_chat_id()
+        safe_customer = html.escape(str(order.company_name or order.user_full_name))
+        safe_phone = html.escape(str(order.user_phone))
+
+        if kind == "signed_contract":
+            new_status = (
+                "signed_uploaded"
+                if order.status in ("awaiting_signature", "pending_slots", "awaiting_slot_choice", "revision_requested")
+                else order.status
+            )
+            await db.update_rental_order_fields(
+                order.id,
+                {
+                    "signed_file_id": file_id,
+                    "signed_file_name": file_name,
+                    "signed_files_json": json.dumps(files_batch, ensure_ascii=False),
+                    "status": new_status,
+                },
+            )
+            await db.add_rental_audit_log(
+                order_id=order.id,
+                actor_id=order.user_id,
+                actor_name=order.user_full_name,
+                actor_role="Клієнт",
+                action="SIGNED_DOC_UPLOADED",
+                details=f"Завантажено підписаний договір ({len(files_batch)} ф.): {all_names_str}",
+            )
+
+            # Спочатку оновлюємо/створюємо картку замовлення в темі Юридичного відділу ('legal')
+            await post_or_update_staff_order_card(context, order.id)
+
+            # Завантажуємо ВСІ файли пакета для відправки на email Юридичного відділу (із безпечними іменами та cleanup)
+            try:
+                tmp_dir = Path(tempfile.gettempdir()) / "transport_bot_rentals"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                downloaded_paths: List[str] = []
+                batch_uid = uuid.uuid4().hex[:8]
+                for idx_f, f_item in enumerate(files_batch, start=1):
+                    try:
+                        tg_file = await context.bot.get_file(f_item["file_id"])
+                        safe_fname = sanitize_safe_filename(f_item.get("file_name") or f"file_{idx_f}.pdf")
+                        local_path = str(tmp_dir / f"signed_{order.id}_{batch_uid}_{idx_f}_{safe_fname}")
+                        await tg_file.download_to_drive(custom_path=local_path)
+                        downloaded_paths.append(local_path)
+                    except Exception as dl_err:
+                        logger.warning(f"Не вдалося завантажити файл #{idx_f} для email Юрвідділу: {dl_err}")
+                if downloaded_paths:
+                    asyncio.get_running_loop().run_in_executor(
+                        None,
+                        send_legal_contract_email,
+                        downloaded_paths,
+                        order.contract_number,
+                        order.company_name or order.user_full_name,
+                        order.signing_scenario,
+                        True,
+                    )
+            except Exception as email_err:
+                logger.warning(f"Не вдалося надіслати файли договору на email Юрвідділу: {email_err}")
+
+            # Пересилаємо всі завантажені клієнтом файли у тему Юридичного відділу ('legal')
+            legal_thread_id = get_staff_topic_thread_id("legal")
+            for idx, f_item in enumerate(files_batch, start=1):
+                caption_staff = (
+                    f"✍️ <b>ПІДПИСАНИЙ КЛІЄНТОМ ДОГОВІР № {order.contract_number} (файл {idx}/{len(files_batch)})</b>\n"
+                    f"👤 Замовник: <b>{safe_customer}</b> ({safe_phone})\n"
+                    f"📎 Файл: <code>{html.escape(str(f_item['file_name']))}</code>\n"
+                    f"📥 Завантажте цей файл для підписання Директором КП «ОМЕТ», а потім прикріпіть двосторонньо підписаний договір кнопкою на картці вище."
+                )
+                send_doc_kwargs: Dict[str, Any] = {
+                    "chat_id": staff_chat_id,
+                    "caption": caption_staff,
+                    "parse_mode": ParseMode.HTML,
+                }
+                if legal_thread_id is not None:
+                    send_doc_kwargs["message_thread_id"] = legal_thread_id
+                try:
+                    if f_item.get("is_photo"):
+                        await context.bot.send_photo(photo=f_item["file_id"], **send_doc_kwargs)
+                    else:
+                        await context.bot.send_document(document=f_item["file_id"], **send_doc_kwargs)
+                except Exception as st_err:
+                    logger.warning(f"Не вдалося переслати підписаний договір у тему Юрвідділу: {st_err}")
+
+            confirm_text = (
+                f"✅ <b>Підписаний договір № {order.contract_number} ({len(files_batch)} файл(ів)) успішно передано до Відділу правового супроводу КП «ОМЕТ»!</b>\n\n"
+                f"Після підписання договору з боку Директора КП «ОМЕТ» бот автоматично надішле Вам двосторонньо підписаний примірник у цей чат."
+            )
+            confirm_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "💳 Завантажити квитанцію оплати IBAN",
+                            callback_data=f"rental_upload_payment:{order.id}",
+                        )
+                    ],
+                    [InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")],
+                ]
+            )
+            await _send_or_edit(update, context, confirm_text, confirm_kb)
+            return ConversationHandler.END
+
+        # kind == "payment_receipt"
         await db.update_rental_order_fields(
             order.id,
             {
-                "signed_file_id": file_id,
-                "signed_file_name": file_name,
-                "signed_files_json": json.dumps(files_batch, ensure_ascii=False),
-                "status": new_status,
+                "payment_file_id": file_id,
+                "payment_files_json": json.dumps(files_batch, ensure_ascii=False),
             },
         )
         await db.add_rental_audit_log(
@@ -3654,130 +4219,48 @@ async def rental_finish_upload_batch(update: Update, context: ContextTypes.DEFAU
             actor_id=order.user_id,
             actor_name=order.user_full_name,
             actor_role="Клієнт",
-            action="SIGNED_DOC_UPLOADED",
-            details=f"Завантажено підписаний договір ({len(files_batch)} ф.): {all_names_str}",
+            action="PAYMENT_RECEIPT_UPLOADED",
+            details=f"Завантажено квитанцію оплати IBAN ({len(files_batch)} ф.: {all_names_str}) на суму {format_money_ua(order.total_price_uah)} грн",
         )
 
-        # Спочатку оновлюємо/створюємо картку замовлення в темі Юридичного відділу ('legal')
+        # Спочатку оновлюємо/створюємо картку замовлення в темі Бухгалтерії ('accounting')
         await post_or_update_staff_order_card(context, order.id)
 
-        # Завантажуємо перший файл для відправки на email Юридичного відділу
-        try:
-            tg_file = await context.bot.get_file(file_id)
-            tmp_dir = Path(tempfile.gettempdir()) / "transport_bot_rentals"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            local_path = str(tmp_dir / f"signed_{order.id}_{file_name}")
-            await tg_file.download_to_drive(custom_path=local_path)
-            asyncio.get_running_loop().run_in_executor(
-                None,
-                send_legal_contract_email,
-                local_path,
-                order.contract_number,
-                order.user_full_name,
-                order.signing_scenario,
-            )
-        except Exception as email_err:
-            logger.warning(f"Не вдалося надіслати файл договору на email Юрвідділу: {email_err}")
-
-        # Пересилаємо всі завантажені клієнтом файли у тему Юридичного відділу ('legal')
-        legal_thread_id = get_staff_topic_thread_id("legal")
+        acc_thread_id = get_staff_topic_thread_id("accounting")
         for idx, f_item in enumerate(files_batch, start=1):
-            caption_staff = (
-                f"✍️ <b>ПІДПИСАНИЙ КЛІЄНТОМ ДОГОВІР № {order.contract_number} (файл {idx}/{len(files_batch)})</b>\n"
-                f"👤 Замовник: <b>{order.company_name or order.user_full_name}</b> ({order.user_phone})\n"
-                f"📎 Файл: <code>{f_item['file_name']}</code>\n"
-                f"📥 Завантажте цей файл для підписання Директором КП «ОМЕТ», а потім прикріпіть двосторонньо підписаний договір кнопкою на картці вище."
+            caption_acc = (
+                f"💳 <b>КВИТАНЦІЯ ОПЛАТИ IBAN ЗА ДОГОВОРОМ № {order.contract_number} (файл {idx}/{len(files_batch)})</b>\n"
+                f"👤 Замовник: <b>{safe_customer}</b> ({safe_phone})\n"
+                f"💰 Сума за договором: <b>{format_money_ua(order.total_price_uah)} грн</b>\n"
+                f"Для підтвердження зарахування коштів натисніть кнопку <b>«💳 Підтвердити оплату IBAN за №{order.contract_number}»</b> на картці вище."
             )
-            send_doc_kwargs: Dict[str, Any] = {
+            send_acc_kwargs: Dict[str, Any] = {
                 "chat_id": staff_chat_id,
-                "caption": caption_staff,
+                "caption": caption_acc,
                 "parse_mode": ParseMode.HTML,
             }
-            if legal_thread_id is not None:
-                send_doc_kwargs["message_thread_id"] = legal_thread_id
+            if acc_thread_id is not None:
+                send_acc_kwargs["message_thread_id"] = acc_thread_id
             try:
                 if f_item.get("is_photo"):
-                    await context.bot.send_photo(photo=f_item["file_id"], **send_doc_kwargs)
+                    await context.bot.send_photo(photo=f_item["file_id"], **send_acc_kwargs)
                 else:
-                    await context.bot.send_document(document=f_item["file_id"], **send_doc_kwargs)
+                    await context.bot.send_document(document=f_item["file_id"], **send_acc_kwargs)
             except Exception as st_err:
-                logger.warning(f"Не вдалося переслати підписаний договір у тему Юрвідділу: {st_err}")
+                logger.warning(f"Не вдалося переслати квитанцію у тему Бухгалтерії: {st_err}")
 
-        context.user_data.pop("rental_upload_target", None)
-
-        confirm_text = (
-            f"✅ <b>Підписаний договір № {order.contract_number} ({len(files_batch)} файл(ів)) успішно передано до Відділу правового супроводу КП «ОМЕТ»!</b>\n\n"
-            f"Після підписання договору з боку Директора КП «ОМЕТ» бот автоматично надішле Вам двосторонньо підписаний примірник у цей чат."
+        receipt_text = (
+            f"✅ <b>Квитанцію оплати IBAN за Договором № {order.contract_number} ({len(files_batch)} файл(ів)) успішно передано до Бухгалтерії КП «ОМЕТ»!</b>\n\n"
+            f"Після підтвердження зарахування коштів та призначення вагона і водія в Депо "
+            f"Ви автоматично отримаєте електронний посадковий талон та правила безпеки."
         )
-        confirm_kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "💳 Завантажити квитанцію оплати IBAN",
-                        callback_data=f"rental_upload_payment:{order.id}",
-                    )
-                ],
-                [InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")],
-            ]
+        receipt_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")]]
         )
-        await _send_or_edit(update, context, confirm_text, confirm_kb)
+        await _send_or_edit(update, context, receipt_text, receipt_kb)
         return ConversationHandler.END
-
-    # kind == "payment_receipt"
-    await db.update_rental_order_fields(
-        order.id,
-        {
-            "payment_file_id": file_id,
-            "payment_files_json": json.dumps(files_batch, ensure_ascii=False),
-        },
-    )
-    await db.add_rental_audit_log(
-        order_id=order.id,
-        actor_id=order.user_id,
-        actor_name=order.user_full_name,
-        actor_role="Клієнт",
-        action="PAYMENT_RECEIPT_UPLOADED",
-        details=f"Завантажено квитанцію оплати IBAN ({len(files_batch)} ф.: {all_names_str}) на суму {order.total_price_uah:.2f} грн",
-    )
-
-    # Спочатку оновлюємо/створюємо картку замовлення в темі Бухгалтерії ('accounting')
-    await post_or_update_staff_order_card(context, order.id)
-
-    acc_thread_id = get_staff_topic_thread_id("accounting")
-    for idx, f_item in enumerate(files_batch, start=1):
-        caption_acc = (
-            f"💳 <b>КВИТАНЦІЯ ОПЛАТИ IBAN ЗА ДОГОВОРОМ № {order.contract_number} (файл {idx}/{len(files_batch)})</b>\n"
-            f"👤 Замовник: <b>{order.company_name or order.user_full_name}</b> ({order.user_phone})\n"
-            f"💰 Сума за договором: <b>{order.total_price_uah:.2f} грн</b>\n"
-            f"Для підтвердження зарахування коштів натисніть кнопку <b>«💳 Підтвердити оплату IBAN за №{order.contract_number}»</b> на картці вище."
-        )
-        send_acc_kwargs: Dict[str, Any] = {
-            "chat_id": staff_chat_id,
-            "caption": caption_acc,
-            "parse_mode": ParseMode.HTML,
-        }
-        if acc_thread_id is not None:
-            send_acc_kwargs["message_thread_id"] = acc_thread_id
-        try:
-            if f_item.get("is_photo"):
-                await context.bot.send_photo(photo=f_item["file_id"], **send_acc_kwargs)
-            else:
-                await context.bot.send_document(document=f_item["file_id"], **send_acc_kwargs)
-        except Exception as st_err:
-            logger.warning(f"Не вдалося переслати квитанцію у тему Бухгалтерії: {st_err}")
-
-    context.user_data.pop("rental_upload_target", None)
-
-    receipt_text = (
-        f"✅ <b>Квитанцію оплати IBAN за Договором № {order.contract_number} ({len(files_batch)} файл(ів)) успішно передано до Бухгалтерії КП «ОМЕТ»!</b>\n\n"
-        f"Після підтвердження зарахування коштів та призначення вагона і водія в Депо "
-        f"Ви автоматично отримаєте електронний посадковий талон та правила безпеки."
-    )
-    receipt_kb = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")]]
-    )
-    await _send_or_edit(update, context, receipt_text, receipt_kb)
-    return ConversationHandler.END
+    finally:
+        context.user_data.pop("_rental_upload_submitting", None)
 
 
 # ================= 10. ВИПРАВЛЕННЯ РЕКВІЗИТІВ ТА ПЕРЕГЕНЕРАЦІЯ ДОГОВОРУ ЗА ЗАУВАЖЕННЯМИ ЮРВІДДІЛУ =================
@@ -3810,6 +4293,7 @@ def _is_order_locked_for_requisites(order: RentalOrder) -> bool:
 async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Відкриває меню вибору реквізиту для оперативного виправлення та перегенерації PDF-договору."""
     query = update.callback_query
+    context.user_data.pop("rental_fix_target", None)
     order_id = int(query.data.split(":")[1])
     order = await db.get_rental_order(order_id)
     if not order or order.user_id != update.effective_user.id:
@@ -3839,12 +4323,14 @@ async def rental_start_fix_requisites(update: Update, context: ContextTypes.DEFA
     if cust_type == "individual":
         text += f"• <b>Паспорт / ID-картка:</b> <code>{html.escape(str(getattr(order, 'user_passport', None) or '—'))}</code>\n"
     text += f"• <b>Адреса / Реквізити:</b> {html.escape(str(getattr(order, 'user_address', None) or '—'))}\n"
-    if cust_type in ("fop", "legal_entity"):
-        text += f"• <b>Підписант / Виписка ЄДР:</b> {html.escape(str(getattr(order, 'signer_name', None) or '—'))}\n"
+    if cust_type == "fop":
+        text += f"• <b>Виписка з ЄДР:</b> {html.escape(str(getattr(order, 'foundation_doc', None) or '—'))}\n"
+    elif cust_type == "legal_entity":
+        text += f"• <b>Підписант / Підстава:</b> {html.escape(str(getattr(order, 'signer_name', None) or '—'))}\n"
     text += (
-        f"• <b>Телефон:</b> <code>{order.user_phone}</code>\n"
+        f"• <b>Телефон:</b> <code>{html.escape(str(order.user_phone))}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Оберіть поле, яке потрібно відкоригувати (після збереження бот автоматично перегенерує оновлений PDF-договір):"
+        f"Оберіть поле, яке потрібно відкоригувати:"
     )
 
     kb_rows: List[List[InlineKeyboardButton]] = [
@@ -3920,7 +4406,7 @@ async def rental_receive_fixed_requisite(update: Update, context: ContextTypes.D
     order_id = int(target["order_id"])
     field_key = target["field"]
     order = await db.get_rental_order(order_id)
-    if not order:
+    if not order or (update.effective_user and order.user_id != update.effective_user.id):
         context.user_data.pop("rental_fix_target", None)
         return ConversationHandler.END
     if _is_order_locked_for_requisites(order):
@@ -3933,6 +4419,14 @@ async def rental_receive_fixed_requisite(update: Update, context: ContextTypes.D
         )
         return ConversationHandler.END
     if len(new_val) < 2:
+        label = FIX_FIELD_LABELS_UA.get(field_key, field_key)
+        await _send_or_edit(
+            update,
+            context,
+            f"⚠️ <b>Значення занадто коротке (мінімум 2 символи).</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"✏️ <b>ОНОВЛЕННЯ РЕКВІЗИТУ ({label})</b>\nВведіть коректне значення:",
+            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Скасувати", callback_data=f"rental_fix_requisites:{order.id}")]]),
+        )
         return States.RENTAL_EDIT_REQUISITES
 
     updates: Dict[str, Any] = {}
@@ -3969,8 +4463,11 @@ async def rental_receive_fixed_requisite(update: Update, context: ContextTypes.D
     elif field_key == "signer":
         val_ok, norm_val, val_err = validate_signer_or_foundation(new_val)
         if val_ok:
-            updates["signer_name"] = norm_val
-            updates["foundation_doc"] = norm_val
+            if cust_type == "fop":
+                updates["foundation_doc"] = norm_val
+            else:
+                updates["signer_name"] = norm_val
+                updates["foundation_doc"] = ""
     elif field_key == "phone":
         val_ok, norm_val, val_err = validate_ua_phone(new_val, user_id=uid)
         if val_ok:
@@ -3979,7 +4476,7 @@ async def rental_receive_fixed_requisite(update: Update, context: ContextTypes.D
     if not val_ok:
         label = FIX_FIELD_LABELS_UA.get(field_key, field_key)
         err_prompt = (
-            f"⚠️ <b>{val_err}</b>\n"
+            f"⚠️ <b>{html.escape(str(val_err))}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n\n"
             f"✏️ <b>ОНОВЛЕННЯ РЕКВІЗИТУ ({label})</b>\n"
             f"Договір: <b>№ {order.contract_number}</b>\n"
@@ -4006,27 +4503,52 @@ async def rental_receive_fixed_requisite(update: Update, context: ContextTypes.D
         action="CLIENT_REQUISITES_UPDATED",
         details=f"Оновлено реквізит ({label_ua}): {new_val}",
     )
-    del context.user_data["rental_fix_target"]
+    context.user_data.pop("rental_fix_target", None)
+
+    is_stage_1_order = bool(
+        updated_order
+        and updated_order.status in ("pending_depot_time", "pending_slots", "awaiting_slot_choice")
+        and not getattr(updated_order, "depot_time_approved_by", None)
+    )
+    sent_to_legal = False
 
     if updated_order:
         await post_or_update_staff_order_card(context, updated_order.id)
-        await _send_order_pdf_package(
-            context,
-            updated_order.user_id,
-            updated_order,
-            send_to_legal_topic=bool(updated_order.signed_file_id),
-        )
+        if not is_stage_1_order:
+            sent_to_legal = bool(updated_order.signed_file_id)
+            await _send_order_pdf_package(
+                context,
+                updated_order.user_id,
+                updated_order,
+                send_to_legal_topic=sent_to_legal,
+            )
 
-    done_text = (
-        f"✅ <b>Реквізити Договору № {order.contract_number} успішно оновлено!</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Вище Вам надіслано <b>перегенерований пакет документів (PDF)</b> із виправленими даними, "
-        f"а оновлений проєкт договору автоматично передано до Відділу правового супроводу КП «ОМЕТ»."
-    )
-    done_kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📤 Завантажити підписаний договір (.p7s / скан)", callback_data=f"rental_upload_signed:{order.id}")],
-        [InlineKeyboardButton("✏️ Змінити ще одне поле реквізитів", callback_data=f"rental_fix_requisites:{order.id}")],
-        [InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")],
-    ])
+    if is_stage_1_order:
+        done_text = (
+            f"✅ <b>Реквізити заявки № {order.contract_number} успішно оновлено!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Оновлені дані будуть використані при формуванні Договору та Рахунку-фактури "
+            f"одразу після погодження часу подачі в Депо КП «ОМЕТ»."
+        )
+        done_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ Змінити ще одне поле реквізитів", callback_data=f"rental_fix_requisites:{order.id}")],
+            [InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")],
+        ])
+    else:
+        legal_note = (
+            ", а оновлений проєкт договору автоматично передано до Відділу правового супроводу КП «ОМЕТ»."
+            if sent_to_legal
+            else ". Після підписання завантажте оновлений договір кнопкою нижче."
+        )
+        done_text = (
+            f"✅ <b>Реквізити Договору № {order.contract_number} успішно оновлено!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Вище Вам надіслано <b>перегенерований пакет документів (PDF)</b> із виправленими даними{legal_note}"
+        )
+        done_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 Завантажити підписаний договір (.p7s / скан)", callback_data=f"rental_upload_signed:{order.id}")],
+            [InlineKeyboardButton("✏️ Змінити ще одне поле реквізитів", callback_data=f"rental_fix_requisites:{order.id}")],
+            [InlineKeyboardButton("📂 Мої діючі договори", callback_data="rental_my_contracts")],
+        ])
     await _send_or_edit(update, context, done_text, done_kb)
     return ConversationHandler.END

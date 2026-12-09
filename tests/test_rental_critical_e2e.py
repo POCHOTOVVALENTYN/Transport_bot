@@ -332,12 +332,19 @@ async def test_crit_06b_depot_propose_times_rejects_invalid_clock():
 
 @pytest.mark.asyncio
 async def test_crit_06c_depot_time_ok_is_idempotent():
-    """ЕТАП 6А: Повторне натискання depot_time_ok не повинно дублювати 3 PDF клієнту."""
+    """ЕТАП 6А: Двокрокове підтвердження depot_time_ok (2 кліки) і захист від дублювання 3 PDF клієнту."""
     import handlers.rental_staff_handlers as sh
 
     test_db, order, orig = await _setup_staff_order()
     try:
         ctx = _make_mock_context()
+        # Крок 1: 1-й клік запитує двокрокове підтвердження (PDF ще не надсилаються)
+        await sh.handle_rental_staff_callback(
+            _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_time_ok:{order.id}", thread_id=15),
+            ctx,
+        )
+        assert ctx.bot.send_document.call_count == 0
+        # Крок 2: 2-й клік протягом 10с підтверджує час -> надсилається рівно 3 PDF
         await sh.handle_rental_staff_callback(
             _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_time_ok:{order.id}", thread_id=15),
             ctx,
@@ -345,6 +352,11 @@ async def test_crit_06c_depot_time_ok_is_idempotent():
         docs_first = ctx.bot.send_document.call_count
         assert docs_first == 3
 
+        # Крок 3: повторні кліки не повинні дублювати PDF
+        await sh.handle_rental_staff_callback(
+            _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_time_ok:{order.id}", thread_id=15),
+            ctx,
+        )
         await sh.handle_rental_staff_callback(
             _make_update(chat_id=-1004341305179, callback_data=f"rental_staff:depot_time_ok:{order.id}", thread_id=15),
             ctx,
@@ -560,6 +572,6 @@ async def test_crit_10_upload_state_accepts_text_feedback_in_bot_wiring():
     idx = bot_src.find("States.RENTAL_UPLOAD_SIGNED_DOC:")
     assert idx != -1
     block = bot_src[idx : idx + 650]
-    assert "filters.TEXT" in block, (
-        "У States.RENTAL_UPLOAD_SIGNED_DOC відсутній MessageHandler(filters.TEXT) — текст користувача не отримає підказку!"
+    assert ("filters.ALL" in block or "filters.TEXT" in block), (
+        "У States.RENTAL_UPLOAD_SIGNED_DOC відсутній MessageHandler для тексту/інших медіа — текст користувача не отримає підказку!"
     )

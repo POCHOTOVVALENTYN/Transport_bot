@@ -36,7 +36,14 @@ from config.settings import (
     VALENTIN_ADMIN_ID,
 )
 from database.db import Database, RentalOrder
-from services.rental_documents_service import generate_rental_boarding_pass_pdf
+from services.rental_documents_service import (
+    compute_vat_breakdown,
+    format_money_ua,
+    format_official_contract_number,
+    generate_rental_boarding_pass_pdf,
+    resolve_extra_services_items,
+    sanitize_safe_filename,
+)
 from utils.logger import logger
 
 db = Database()
@@ -65,8 +72,69 @@ TOPIC_TITLES_UA: Dict[str, str] = {
 # Двоетапне підтвердження натискання: (user_id, order_id, action_key) -> timestamp
 _PENDING_CONFIRMATIONS: Dict[Tuple[int, int, str], float] = {}
 
-# Очікування текстового вводу від співробітника: (chat_id, user_id) -> {"mode": "slots"|"depot"|"depot_add_slot", ...}
-_PENDING_STAFF_INPUT: Dict[Tuple[int, int], Dict[str, Any]] = {}
+# Очікування текстового вводу від співробітника: (chat_id, thread_id, user_id) -> {"mode": ..., "expires_at": float, ...}
+_PENDING_STAFF_INPUT: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+_PENDING_INPUT_TTL_SEC = 900.0
+
+
+def _norm_thread_key(thread_id: Optional[int]) -> int:
+    return int(thread_id) if thread_id is not None else 0
+
+
+def _prune_pending_staff_input() -> None:
+    now_ts = time.monotonic()
+    expired_keys = [
+        k for k, v in list(_PENDING_STAFF_INPUT.items())
+        if isinstance(v, dict) and float(v.get("expires_at") or 0.0) < now_ts
+    ]
+    for k in expired_keys:
+        _PENDING_STAFF_INPUT.pop(k, None)
+
+
+def _set_pending_staff_input(
+    chat_id: int,
+    thread_id: Optional[int],
+    user_id: int,
+    payload: Dict[str, Any],
+) -> None:
+    _prune_pending_staff_input()
+    t_key = _norm_thread_key(thread_id)
+    entry = dict(payload)
+    entry["thread_id"] = thread_id
+    entry["expires_at"] = time.monotonic() + _PENDING_INPUT_TTL_SEC
+    _PENDING_STAFF_INPUT[(int(chat_id), t_key, int(user_id))] = entry
+
+
+def _get_pending_staff_input(
+    chat_id: int,
+    thread_id: Optional[int],
+    user_id: int,
+) -> Optional[Dict[str, Any]]:
+    _prune_pending_staff_input()
+    t_key = _norm_thread_key(thread_id)
+    return _PENDING_STAFF_INPUT.get((int(chat_id), t_key, int(user_id)))
+
+
+def _pop_pending_staff_input(
+    chat_id: int,
+    thread_id: Optional[int],
+    user_id: int,
+) -> Optional[Dict[str, Any]]:
+    _prune_pending_staff_input()
+    t_key = _norm_thread_key(thread_id)
+    return _PENDING_STAFF_INPUT.pop((int(chat_id), t_key, int(user_id)), None)
+
+
+def _format_extras_staff_line(order: RentalOrder) -> str:
+    """Формує рядок обраних додаткових послуг для службових карток (Депо, ВУПтаП, Юрвідділ, Бухгалтерія)."""
+    items = resolve_extra_services_items({"extra_services_json": getattr(order, "extra_services_json", None)})
+    extras_price = float(getattr(order, "extras_price_uah", 0.0) or 0.0)
+    if not items and extras_price <= 0:
+        return ""
+    if items:
+        titles_str = ", ".join(html.escape(it["title"]) for it in items)
+        return f"✨ <b>Додаткові послуги ({format_money_ua(extras_price)} грн):</b> {titles_str}\n"
+    return f"✨ <b>Додаткові послуги:</b> {format_money_ua(extras_price)} грн\n"
 
 
 def is_rental_access_allowed(user_id: int) -> bool:
@@ -182,21 +250,50 @@ async def send_to_staff_topic(
         return None
 
 
-def has_staff_role(user_id: int, role_key: str, chat_id: Optional[int] = None) -> bool:
-    """Перевіряє наявність ролі у співробітника. Валентин та учасники закритої штабної групи мають доступ."""
+_ROLE_TO_TOPIC_KEY: Dict[str, str] = {
+    "legal_dept": "legal",
+    "accounting_dept": "accounting",
+    "depot_tram": "depot",
+    "depot_trolley": "depot",
+}
+
+
+def has_staff_role(
+    user_id: int,
+    role_key: str,
+    chat_id: Optional[int] = None,
+    thread_id: Optional[int] = None,
+) -> bool:
+    """
+    Перевіряє повноваження співробітника КП «ОМЕТ» (ізоляція за чатом штабу, темою відділу та роллю).
+    Бета-клієнти з RENTAL_ALLOWED_USER_IDS НЕ мають службових прав.
+    """
     uid = int(user_id)
-    if uid == VALENTIN_ADMIN_ID or uid in RENTAL_ALLOWED_USER_IDS:
+    if uid == VALENTIN_ADMIN_ID:
         return True
-    base_ids = RENTAL_STAFF_ROLES.get(role_key, [])
-    if uid in base_ids:
-        return True
+
+    active_staff_chat = get_active_staff_chat_id()
+    if chat_id is None or int(chat_id) != active_staff_chat:
+        return False
+
     cfg = _load_runtime_staff_config()
+    topics_map = cfg.get("topics", {}) if isinstance(cfg.get("topics"), dict) else {}
+    required_topic = _ROLE_TO_TOPIC_KEY.get(role_key)
+    if required_topic and thread_id is not None:
+        expected_tid = topics_map.get(required_topic)
+        vuptap_tid = topics_map.get("vuptap")
+        if expected_tid is not None and int(thread_id) != int(expected_tid):
+            if vuptap_tid is None or int(thread_id) != int(vuptap_tid):
+                return False
+
+    base_ids = [int(x) for x in RENTAL_STAFF_ROLES.get(role_key, [])]
     extra_ids = [int(x) for x in cfg.get("roles", {}).get(role_key, [])]
-    if uid in extra_ids:
-        return True
-    if chat_id is not None and int(chat_id) == get_active_staff_chat_id() and not extra_ids:
-        return True
-    return False
+    explicit_ids = (set(base_ids) | set(extra_ids)) - {VALENTIN_ADMIN_ID}
+    if explicit_ids:
+        return uid in explicit_ids
+
+    # Якщо список конкретних ID для відділу ще не заповнений — дозволяємо учасникам штабної групи у межах профільної теми
+    return True
 
 
 def check_two_step_confirmation(user_id: int, order_id: int, action_key: str, window_sec: float = 10.0) -> bool:
@@ -205,6 +302,9 @@ def check_two_step_confirmation(user_id: int, order_id: int, action_key: str, wi
     Перший клік повертає False і реєструє намір на 10 секунд; повторний клік повертає True.
     """
     now_ts = time.monotonic()
+    stale_keys = [k for k, ts in list(_PENDING_CONFIRMATIONS.items()) if (now_ts - ts) > 60.0]
+    for k in stale_keys:
+        _PENDING_CONFIRMATIONS.pop(k, None)
     key = (int(user_id), int(order_id), action_key)
     prev_ts = _PENDING_CONFIRMATIONS.get(key)
     if prev_ts is not None and (now_ts - prev_ts) <= window_sec:
@@ -313,14 +413,14 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
         deadline_str = order.slot_lock_expires_at.strftime("%d.%m.%Y %H:%M")
 
     depot_time_by = getattr(order, "depot_time_approved_by", None) or order.traffic_approved_by
-    time_mark = f"✅ Погоджено ({depot_time_by})" if depot_time_by else "⏳ Очікує погодження часу в Депо"
+    time_mark = f"✅ Погоджено ({html.escape(str(depot_time_by))})" if depot_time_by else "⏳ Очікує погодження часу в Депо"
 
     signed_list = _parse_json_files_list(getattr(order, "signed_files_json", None))
     signed_count = len(signed_list) if signed_list else (1 if order.signed_file_id else 0)
     if order.status == "revision_requested":
         legal_mark = "⚠️ Повернуто замовнику на доопрацювання (правки)"
     elif order.legal_approved_by:
-        legal_mark = f"✅ Двосторонньо підписано ({order.legal_approved_by})"
+        legal_mark = f"✅ Двосторонньо підписано ({html.escape(str(order.legal_approved_by))})"
     elif signed_count > 0:
         legal_mark = f"📄 Клієнт завантажив ({signed_count} ф.) — очікує підпису Директора"
     else:
@@ -329,7 +429,7 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
     pay_list = _parse_json_files_list(getattr(order, "payment_files_json", None))
     pay_count = len(pay_list) if pay_list else (1 if order.payment_file_id else 0)
     if order.accounting_approved_by:
-        acc_mark = f"✅ Оплату підтверджено ({order.accounting_approved_by})"
+        acc_mark = f"✅ Оплату підтверджено ({html.escape(str(order.accounting_approved_by))})"
     elif pay_count > 0:
         acc_mark = f"🧾 Квитанцію завантажено ({pay_count} ф.) — очікує Бухгалтерію"
     else:
@@ -345,8 +445,8 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
     else:
         depot_mark = "⏳ Очікує підписання договору та підтвердження оплати"
 
-    vat_val = round(order.total_price_uah / 6.0, 2)
-    without_vat = round(order.total_price_uah - vat_val, 2)
+    without_vat, vat_val = compute_vat_breakdown(float(order.total_price_uah or 0.0))
+    extras_line = _format_extras_staff_line(order)
     cust_type_label = {
         "individual": "🚶 Фізособа",
         "fop": "💼 ФОП",
@@ -363,6 +463,8 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
         logs_block = "━━━━━━━━━━━━━━━━━━━━\n📜 <b>ДЕТАЛІЗОВАНИЙ ЖУРНАЛ ЗАМОВЛЕННЯ (AUDIT TRAIL):</b>\n" + "\n".join(log_items) + "\n"
 
     safe_vuptap_name = html.escape(str(order.company_name or order.user_full_name))
+    safe_wagon = html.escape(str(order.wagon_type or ""))
+    safe_route = html.escape(route_chain)
     return (
         f"🚋 <b>ЗВЕДЕНА КАРТКА ЗАМОВЛЕННЯ № {order.contract_number}</b>\n"
         f"🆔 Код: <code>{order.order_uid}</code> | Статус: <b>{STATUS_LABELS_UA.get(order.status, order.status)}</b>\n"
@@ -374,11 +476,12 @@ async def format_vuptap_summary_card_text(order: RentalOrder) -> str:
         f"📝 <b>Формат договору:</b> {scenario_str}\n"
         f"🔥 <b>Правила поведінки та ПБ:</b> {safety_stamp}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🚊 <b>Рухомий склад:</b> <b>{order.wagon_type}</b> (Депо: <b>{order.depot_code}</b>)\n"
-        f"🗺️ <b>Маршрут:</b> {route_chain}\n"
-        f"📏 <b>Телеметрія:</b> <b>{order.total_distance_km:.2f} км</b> | <b>{order.total_duration_min} хв</b>\n"
-        f"💰 <b>Сума за договором:</b> <b>{order.total_price_uah:,.2f} грн</b> "
-        f"(без ПДВ: {without_vat:,.2f} грн, ПДВ 20%: {vat_val:,.2f} грн)\n"
+        f"🚊 <b>Рухомий склад:</b> <b>{safe_wagon}</b> (Депо: <b>{order.depot_code}</b>)\n"
+        f"🗺️ <b>Маршрут:</b> {safe_route}\n"
+        f"📏 <b>Розрахунок ОМЕТ:</b> <b>{order.total_distance_km:.2f} км</b> | <b>{order.total_duration_min} хв</b>\n"
+        f"{extras_line}"
+        f"💰 <b>Сума за договором:</b> <b>{format_money_ua(order.total_price_uah)} грн</b> "
+        f"(без ПДВ: {format_money_ua(without_vat)} грн, ПДВ 20%: {format_money_ua(vat_val)} грн)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🏛️ <b>ЕТАПИ ПРОХОДЖЕННЯ ЗАЯВКИ КП «ОМЕТ»:</b>\n"
         f"1️⃣ 🕒 Етап 1 (Погодження часу в Депо): {time_mark}\n"
@@ -434,7 +537,7 @@ async def format_legal_card_text(order: RentalOrder) -> str:
     if order.status == "revision_requested":
         approval_str = "⚠️ Повернуто замовнику на доопрацювання (очікує повторного завантаження)"
     elif order.legal_approved_by:
-        approval_str = f"✅ Договір з підписом Директора надіслано клієнту ({order.legal_approved_by}, файлів: {len(dir_list) or 1})"
+        approval_str = f"✅ Договір з підписом Директора надіслано клієнту ({html.escape(str(order.legal_approved_by))}, файлів: {len(dir_list) or 1})"
     else:
         approval_str = "⏳ Очікує підписання Директором КП «ОМЕТ» та завантаження у бот"
 
@@ -447,15 +550,19 @@ async def format_legal_card_text(order: RentalOrder) -> str:
     if getattr(order, "user_address", None):
         req_lines.append(f"• <b>Адреса / Реквізити:</b> {html.escape(str(order.user_address))}")
     if getattr(order, "signer_name", None):
-        req_lines.append(f"• <b>Підписант / Виписка ЄДР:</b> {html.escape(str(order.signer_name))}")
+        req_lines.append(f"• <b>Підписант:</b> {html.escape(str(order.signer_name))}")
+    if getattr(order, "foundation_doc", None):
+        req_lines.append(f"• <b>Підстава / Виписка ЄДР:</b> {html.escape(str(order.foundation_doc))}")
     req_block = "\n".join(req_lines)
+    extras_line = _format_extras_staff_line(order)
 
     return (
         f"⚖️ <b>ЮРИДИЧНИЙ ВІДДІЛ: ДОГОВІР ОРЕНДИ № {order.contract_number}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>Статус замовника:</b> {cust_type_label}\n"
-        f"📞 <b>Телефон:</b> <code>{order.user_phone}</code>\n"
+        f"📞 <b>Телефон:</b> <code>{html.escape(str(order.user_phone))}</code>\n"
         f"📅 <b>Погоджена дата та час рейсу:</b> <b>{order.rental_date} о {order.rental_time_slot or '—'}</b>\n"
+        f"{extras_line}"
         f"📋 <b>Реквізити у договорі:</b>\n{req_block}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📝 <b>Формат підписання:</b> {scenario_str}\n"
@@ -497,16 +604,16 @@ def build_legal_order_keyboard(order: RentalOrder) -> InlineKeyboardMarkup:
 
 async def format_accounting_card_text(order: RentalOrder) -> str:
     """Формує картку фінансового контролю для теми 'Бухгалтерія' (надходить лише після завантаження квитанції клієнтом)."""
-    from services.rental_documents_service import format_money_ua, build_nbu_iban_payment_purpose
+    from services.rental_documents_service import build_nbu_iban_payment_purpose
     total_val = float(order.total_price_uah or 0.0)
-    vat_val = round(total_val / 6.0, 2)
-    without_vat = round(total_val - vat_val, 2)
+    without_vat, vat_val = compute_vat_breakdown(total_val)
     contract_d = order.created_at.strftime("%d.%m.%Y") if order.created_at else datetime.datetime.now().strftime("%d.%m.%Y")
-    purpose = build_nbu_iban_payment_purpose(order.contract_number, contract_d)
-    payment_status = f"✅ Зараховано ({order.accounting_approved_by})" if order.accounting_approved_by else "⏳ Очікує перевірки та підтвердження Бухгалтерією"
+    purpose = build_nbu_iban_payment_purpose(order.contract_number, contract_d, wagon_type=order.wagon_type)
+    payment_status = f"✅ Зараховано ({html.escape(str(order.accounting_approved_by))})" if order.accounting_approved_by else "⏳ Очікує перевірки та підтвердження Бухгалтерією"
     pay_list = _parse_json_files_list(getattr(order, "payment_files_json", None))
     pay_count = len(pay_list) if pay_list else (1 if order.payment_file_id else 0)
     receipt_doc = f"✅ Квитанцію завантажено клієнтом ({pay_count} файл(ів))" if pay_count > 0 else "⏳ Очікує оплати замовником"
+    extras_line = _format_extras_staff_line(order)
 
     return (
         f"💳 <b>БУХГАЛТЕРІЯ: ПЕРЕВІРКА ОПЛАТИ ЗА ДОГОВОРОМ № {order.contract_number}</b>\n"
@@ -514,13 +621,14 @@ async def format_accounting_card_text(order: RentalOrder) -> str:
         f"👤 <b>Платник (Замовник):</b> {html.escape(str(order.company_name or order.user_full_name))}\n"
         f"🪪 <b>РНОКПП / ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code> | 📞 <code>{html.escape(str(order.user_phone))}</code>\n"
         f"📅 <b>Дата та час рейсу:</b> <b>{order.rental_date} о {order.rental_time_slot or '—'}</b>\n"
+        f"{extras_line}"
         f"💰 <b>Загальна сума до сплати:</b> <b>{format_money_ua(total_val)} грн</b>\n"
         f"   • Сума без ПДВ: {format_money_ua(without_vat)} грн\n"
         f"   • ПДВ 20%: {format_money_ua(vat_val)} грн\n"
         f"🏛️ <b>Реквізити КП «ОМЕТ»:</b>\n"
         f"   • IBAN: <code>{RENTAL_IBAN_ACCOUNT}</code>\n"
         f"   • ЄДРПОУ: <code>{RENTAL_IBAN_EDRPOU}</code>\n"
-        f"📝 <b>Призначення платежу:</b>\n<code>{purpose}</code>\n"
+        f"📝 <b>Призначення платежу:</b>\n<code>{html.escape(purpose)}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🧾 <b>Квитанція замовника:</b> {receipt_doc}\n"
         f"💳 <b>Статус зарахування коштів:</b> <b>{payment_status}</b>"
@@ -538,10 +646,6 @@ def build_accounting_order_keyboard(order: RentalOrder) -> InlineKeyboardMarkup:
                     f"💳 Підтвердити оплату IBAN за №{order.contract_number}",
                     callback_data=f"rental_staff:acc_ok:{oid}",
                 )
-            ])
-        else:
-            rows.append([
-                InlineKeyboardButton("✅ Оплату підтверджено Бухгалтерією", callback_data=f"rental_staff:acc_ok:{oid}")
             ])
         rows.append([
             InlineKeyboardButton("💬 Коментар клієнту", callback_data=f"rental_staff:comment_client:{oid}:accounting"),
@@ -595,16 +699,22 @@ async def format_depot_card_text(order: RentalOrder) -> str:
                 f"або запропонуйте інший доступний час на цю дату кнопками нижче.\n"
             )
 
+    extras_line = _format_extras_staff_line(order)
+    safe_wagon = html.escape(str(order.wagon_type or ""))
+    safe_pickup = html.escape(str(order.pickup_stop or ""))
+    safe_dropoff = html.escape(str(order.dropoff_stop or ""))
+    safe_via = html.escape(via_str)
     return (
         f"🚋 <b>{status_header} (ДОГОВІР № {order.contract_number})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>Замовник:</b> {html.escape(str(order.company_name or order.user_full_name))} (<code>{html.escape(str(order.user_phone))}</code>)\n"
-        f"🚊 <b>Рухомий склад:</b> <b>{order.wagon_type}</b> (База: <b>{order.depot_code}</b>)\n"
+        f"🚊 <b>Рухомий склад:</b> <b>{safe_wagon}</b> (База: <b>{order.depot_code}</b>)\n"
         f"📅 <b>Дата та час подачі:</b> <b>{order.rental_date}</b> о <b>{order.rental_time_slot or 'час узгоджується'}</b>\n"
-        f"📍 <b>Маршрут:</b> <b>{order.pickup_stop}</b> ➡️ [{via_str}] ➡️ <b>{order.dropoff_stop}</b>\n"
+        f"📍 <b>Маршрут:</b> <b>{safe_pickup}</b> ➡️ [{safe_via}] ➡️ <b>{safe_dropoff}</b>\n"
         f"⏱️ <b>Тривалість:</b> {order.total_duration_min} хв (нульовий рейс подачі: {order.duration_pull_out_min} хв, заїзд у депо: {order.duration_pull_in_min} хв)\n"
-        f"🛣️ <b>Загальний пробіг:</b> {order.total_distance_km:.2f} км"
-        f"{time_approval_line}\n"
+        f"🛣️ <b>Загальний пробіг:</b> {order.total_distance_km:.2f} км\n"
+        f"{extras_line}"
+        f"{time_approval_line}"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👨‍✈️ <b>Призначений екіпаж:</b> {assigned_info}\n"
         f"📋 <b>Готовність до випуску:</b> Час Депо: {'✅' if not is_stage_1 else '⏳'} | "
@@ -623,7 +733,7 @@ def build_depot_order_keyboard(order: RentalOrder) -> InlineKeyboardMarkup:
     is_stage_4_ready = bool(order.legal_approved_by) and bool(order.accounting_approved_by)
 
     if is_stage_1:
-        if order.rental_time_slot:
+        if order.rental_time_slot and order.status != "awaiting_slot_choice":
             rows.append([
                 InlineKeyboardButton(
                     f"✅ Погодити час подачі ({order.rental_date} о {order.rental_time_slot})",
@@ -934,6 +1044,8 @@ ACTION_REQUIRED_ROLE: Dict[str, Tuple[str, str]] = {
     "acc_ok": ("accounting_dept", "Бухгалтерія"),
     "confirm_acc_ok": ("accounting_dept", "Бухгалтерія"),
     "depot_assign": ("depot_tram", "Депо"),
+    "confirm_depot_assign": ("depot_tram", "Депо"),
+    "retry_depot_assign": ("depot_tram", "Депо"),
     "comment_client": ("traffic_service", "Штаб КП ОМЕТ"),
     "comment_internal": ("traffic_service", "Штаб КП ОМЕТ"),
     "confirm_send_msg": ("traffic_service", "Штаб КП ОМЕТ"),
@@ -944,10 +1056,11 @@ ACTION_REQUIRED_ROLE: Dict[str, Tuple[str, str]] = {
 }
 
 PROMPT_ONLY_ACTIONS = (
-    "depot_time_ok",
     "depot_time_alt",
     "confirm_propose_times",
     "depot_assign",
+    "confirm_depot_assign",
+    "retry_depot_assign",
     "add_slots",
     "legal_upload_dir",
     "confirm_dir_doc",
@@ -991,9 +1104,9 @@ async def _notify_depot_if_order_activated(
                 (
                     f"🟢 <b>ЗАЯВКА НА ВИПУСК ВАГОНА АКТИВОВАНО (ДОГОВІР № {fresh.contract_number})!</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"• ⚖️ Двосторонньо підписаний договір: <b>підтверджено ({fresh.legal_approved_by})</b>\n"
-                    f"• 💳 Оплата IBAN ({fresh.total_price_uah:.2f} грн): <b>підтверджено ({fresh.accounting_approved_by})</b>\n"
-                    f"• 📅 Подача вагона: <b>{fresh.rental_date} о {fresh.rental_time_slot}</b> ({fresh.pickup_stop})\n\n"
+                    f"• ⚖️ Двосторонньо підписаний договір: <b>підтверджено ({html.escape(str(fresh.legal_approved_by))})</b>\n"
+                    f"• 💳 Оплата IBAN ({format_money_ua(fresh.total_price_uah)} грн): <b>підтверджено ({html.escape(str(fresh.accounting_approved_by))})</b>\n"
+                    f"• 📅 Подача вагона: <b>{fresh.rental_date} о {fresh.rental_time_slot}</b> ({html.escape(str(fresh.pickup_stop))})\n\n"
                     f"🚋 Натисніть кнопку <b>«🚋 Призначити бортовий № вагона та ПІБ водія»</b> на картці замовлення, "
                     f"щоб підтвердити заявку по договору та надіслати клієнту посадковий талон і правила безпеки."
                 ),
@@ -1014,41 +1127,74 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         return
 
     action = parts[1]
-    order_id = int(parts[2])
+    try:
+        order_id = int(parts[2])
+    except (ValueError, TypeError):
+        await query.answer("⚠️ Некоректний ідентифікатор замовлення.", show_alert=True)
+        return
     topic_key_arg = parts[3] if len(parts) > 3 else None
+    submode_arg = parts[4] if len(parts) > 4 else None
     user = update.effective_user
     user_id = user.id
     actor_name = user.full_name or user.username or str(user_id)
+    thread_id = getattr(query.message, "message_thread_id", None) if query.message else None
+    chat_id_for_rbac = update.effective_chat.id if update.effective_chat else None
+
+    # 0. Ізоляція службових кнопок: дозволено лише у штабній групі або супер-адміну
+    if user_id != VALENTIN_ADMIN_ID and (chat_id_for_rbac is None or int(chat_id_for_rbac) != get_active_staff_chat_id()):
+        await query.answer("⛔ Службові дії доступні виключно у закритій групі штабу КП «ОМЕТ».", show_alert=True)
+        return
 
     order = await db.get_rental_order(order_id)
     if not order:
         await query.answer("❌ Замовлення не знайдено в базі даних.", show_alert=True)
         return
 
-    # 1. Перевірка ролі підрозділу (RBAC)
-    chat_id_for_rbac = update.effective_chat.id if update.effective_chat else None
+    # 1. Перевірка ролі підрозділу та відповідності теми (RBAC)
     req_role_key, role_label = ACTION_REQUIRED_ROLE.get(action, ("traffic_service", "Штаб"))
-    if action in ("depot_assign", "depot_time_ok", "depot_time_alt", "confirm_propose_times"):
+    if action in ("depot_assign", "confirm_depot_assign", "retry_depot_assign", "depot_time_ok", "depot_time_alt", "confirm_propose_times"):
         if order.transport_type == "TROLLEYBUS":
-            allowed = has_staff_role(user_id, "depot_trolley", chat_id_for_rbac) or has_staff_role(user_id, "depot_tram", chat_id_for_rbac)
+            allowed = has_staff_role(user_id, "depot_trolley", chat_id_for_rbac, thread_id) or has_staff_role(user_id, "depot_tram", chat_id_for_rbac, thread_id)
             role_label = "Тролейбусне депо"
         else:
-            allowed = has_staff_role(user_id, "depot_tram", chat_id_for_rbac)
+            allowed = has_staff_role(user_id, "depot_tram", chat_id_for_rbac, thread_id)
             role_label = f"Депо {order.depot_code}"
     elif action == "vuptap_ok":
         allowed = (
-            has_staff_role(user_id, "vuptap_dept", chat_id_for_rbac)
-            or has_staff_role(user_id, "depot_tram", chat_id_for_rbac)
-            or has_staff_role(user_id, "traffic_service", chat_id_for_rbac)
+            has_staff_role(user_id, "vuptap_dept", chat_id_for_rbac, thread_id)
+            or has_staff_role(user_id, "depot_tram", chat_id_for_rbac, thread_id)
+            or has_staff_role(user_id, "traffic_service", chat_id_for_rbac, thread_id)
         )
     elif action in ("comment_client", "comment_internal", "confirm_send_msg", "retry_send_msg", "cancel_pending"):
         allowed = is_rental_staff_member(user_id, chat_id_for_rbac)
     else:
-        allowed = has_staff_role(user_id, req_role_key, chat_id_for_rbac)
+        allowed = has_staff_role(user_id, req_role_key, chat_id_for_rbac, thread_id)
 
     if not allowed:
         await query.answer(
-            f"⛔ Доступ обмежено! Ця кнопка призначена виключно для підрозділу «{role_label}».",
+            f"⛔ Доступ обмежено! Ця кнопка призначена виключно для підрозділу «{role_label}» у відповідній темі.",
+            show_alert=True,
+        )
+        return
+
+    now_dt = datetime.datetime.now()
+    chat_id = update.effective_chat.id
+
+    if action == "cancel_pending":
+        _pop_pending_staff_input(chat_id, thread_id, user_id)
+        await query.answer("Дію скасовано.")
+        try:
+            await query.edit_message_text(
+                f"❌ Дію за Договором <b>№ {order.contract_number}</b> скасовано.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        return
+
+    if order.status in ("cancelled", "expired_36h", "completed"):
+        await query.answer(
+            "🚫 Дія неможлива: цю заявку вже завершено, скасовано або прострочено.",
             show_alert=True,
         )
         return
@@ -1061,40 +1207,32 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         )
         return
 
-    now_dt = datetime.datetime.now()
-    thread_id = getattr(query.message, "message_thread_id", None) if query.message else None
-    chat_id = update.effective_chat.id
-
-    if action == "cancel_pending":
-        _PENDING_STAFF_INPUT.pop((chat_id, user_id), None)
-        await query.answer("Дію скасовано.")
-        try:
-            await query.edit_message_text(
-                f"❌ Дію за Договором <b>№ {order.contract_number}</b> скасовано.",
-                parse_mode=ParseMode.HTML,
-            )
-        except Exception:
-            pass
-        return
-
-    if order.status in ("cancelled", "expired_36h"):
-        await query.answer(
-            "🚫 Дія неможлива: цю заявку вже скасовано або прострочено (36 год).",
-            show_alert=True,
-        )
-        return
-
     # --- ЕТАП 1: ПОГОДЖЕННЯ ЧАСУ ПОДАЧІ ВАГОНА В ДЕПО ---
     if action == "depot_time_ok":
         if (
-            order.status not in ("pending_depot_time", "pending_slots", "awaiting_slot_choice")
+            order.status not in ("pending_depot_time", "pending_slots")
             or getattr(order, "depot_time_approved_by", None)
         ):
             await query.answer(
-                "✅ Час подачі для цієї заявки вже погоджено або заявка вже перейшла на наступний етап.",
+                "✅ Час подачі для цієї заявки вже погоджено, запропоновано альтернативу або заявка перейшла далі.",
                 show_alert=True,
             )
             return
+
+        if order.rental_time_slot:
+            overlap = await db.has_overlapping_active_order(
+                wagon_type=order.wagon_type,
+                rental_date=order.rental_date,
+                rental_time_slot=order.rental_time_slot,
+                exclude_order_id=order.id,
+            )
+            if overlap:
+                await query.answer(
+                    f"⚠️ Конфлікт графіка! Вагон «{order.wagon_type}» уже зайнятий на {order.rental_date} о {order.rental_time_slot} "
+                    f"(Договір №{overlap.contract_number}). Запропонуйте клієнту інший час!",
+                    show_alert=True,
+                )
+                return
 
         lock_hours = RENTAL_PAPER_LOCK_HOURS
         expires_at = now_dt + datetime.timedelta(hours=lock_hours)
@@ -1109,6 +1247,13 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
                 "status": "awaiting_signature",
             },
         )
+        if order.rental_time_slot:
+            await db.lock_rental_slot(
+                rental_date=order.rental_date,
+                slot_time=order.rental_time_slot,
+                transport_type=order.transport_type,
+                order_id=order.id,
+            )
         await db.add_rental_audit_log(
             order_id=order.id,
             actor_id=user_id,
@@ -1124,15 +1269,19 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         return
 
     if action == "confirm_propose_times":
-        pending_slots = _PENDING_STAFF_INPUT.pop((chat_id, user_id), None)
-        if not pending_slots or pending_slots.get("order_id") != order.id:
-            for k_tup, v_dict in list(_PENDING_STAFF_INPUT.items()):
-                if v_dict.get("mode") == "awaiting_slots_confirm" and v_dict.get("order_id") == order.id:
-                    pending_slots = v_dict
-                    _PENDING_STAFF_INPUT.pop(k_tup, None)
-                    break
+        if (
+            order.status not in ("pending_depot_time", "pending_slots", "awaiting_slot_choice")
+            or getattr(order, "depot_time_approved_by", None)
+        ):
+            await query.answer("⚠️ Неможливо запропонувати інший час: час уже погоджено або заявка перейшла на наступний етап.", show_alert=True)
+            return
 
-        valid_slots = (pending_slots or {}).get("slots", [])
+        pending_slots = _pop_pending_staff_input(chat_id, thread_id, user_id)
+        if not pending_slots or pending_slots.get("order_id") != order.id:
+            await query.answer("⚠️ Чернетку запропонованих годин не знайдено або термін сесії вичерпано. Натисніть «Запропонувати інший час» ще раз.", show_alert=True)
+            return
+
+        valid_slots = list((pending_slots or {}).get("slots", []))
         if not valid_slots:
             await query.answer("⚠️ Чернетку запропонованих годин не знайдено. Натисніть «Запропонувати інший час» ще раз.", show_alert=True)
             return
@@ -1144,6 +1293,16 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             added_by_id=user_id,
             added_by_name=actor_name,
         )
+        avail_now = set(await db.get_available_rental_slots(order.rental_date, order.transport_type))
+        free_proposed = [sl for sl in valid_slots if sl in avail_now]
+        if not free_proposed:
+            await query.answer(
+                "⚠️ Усі запропоновані години вже зайняті/заблоковані іншими заявками. Вкажіть інші вільні слоти!",
+                show_alert=True,
+            )
+            return
+        valid_slots = free_proposed
+
         await db.update_rental_order_fields(
             order.id,
             {
@@ -1203,14 +1362,24 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         return
 
     if action in ("depot_time_alt", "add_slots"):
+        if (
+            order.status not in ("pending_depot_time", "pending_slots", "awaiting_slot_choice")
+            or getattr(order, "depot_time_approved_by", None)
+        ):
+            await query.answer("⚠️ Час для цієї заявки вже погоджено.", show_alert=True)
+            return
         target_depot_thread = thread_id if thread_id is not None else get_staff_topic_thread_id("depot")
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-            "mode": "depot_propose_times",
-            "order_id": order.id,
-            "rental_date": order.rental_date,
-            "transport_type": order.transport_type,
-            "thread_id": target_depot_thread,
-        }
+        _set_pending_staff_input(
+            chat_id,
+            target_depot_thread,
+            user_id,
+            {
+                "mode": "depot_propose_times",
+                "order_id": order.id,
+                "rental_date": order.rental_date,
+                "transport_type": order.transport_type,
+            },
+        )
         await query.answer("Введіть доступні години подачі у чат теми")
         prompt_kwargs: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -1233,12 +1402,16 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
     # --- ЕТАП 3А: ЮРИДИЧНИЙ ВІДДІЛ — ЗАВАНТАЖЕННЯ ДОГОВОРУ З ПІДПИСОМ ДИРЕКТОРА КП «ОМЕТ» ---
     if action == "legal_upload_dir":
         target_legal_thread = thread_id if thread_id is not None else get_staff_topic_thread_id("legal")
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-            "mode": "legal_upload_dir",
-            "order_id": order.id,
-            "thread_id": target_legal_thread,
-            "files": [],
-        }
+        _set_pending_staff_input(
+            chat_id,
+            target_legal_thread,
+            user_id,
+            {
+                "mode": "legal_upload_dir",
+                "order_id": order.id,
+                "files": [],
+            },
+        )
         await query.answer("Надішліть файл(и) підписаного Директором договору у цю тему")
         l_kwargs: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -1246,7 +1419,7 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
                 f"📥 <b>ЗАВАНТАЖЕННЯ ДОГОВОРУ З ПІДПИСОМ ДИРЕКТОРА КП «ОМЕТ»</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"• 📄 <b>Договір:</b> <b>№ {order.contract_number}</b>\n"
-                f"• 👤 <b>Замовник:</b> {order.company_name or order.user_full_name}\n"
+                f"• 👤 <b>Замовник:</b> {html.escape(str(order.company_name or order.user_full_name))}\n"
                 f"• 📅 <b>Дата та час рейсу:</b> {order.rental_date} о {order.rental_time_slot or '—'}\n\n"
                 f"Надішліть у цю тему 1 або декілька файлів двосторонньо підписаного договору "
                 f"(<code>.p7s</code>, <code>.pdf</code> або фото/скани).\n"
@@ -1263,35 +1436,28 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         return
 
     if action == "confirm_dir_doc":
-        pending_entry = _PENDING_STAFF_INPUT.get((chat_id, user_id))
+        pending_entry = _pop_pending_staff_input(chat_id, thread_id, user_id)
         if not pending_entry or pending_entry.get("order_id") != order.id:
-            for k_tup, v_dict in list(_PENDING_STAFF_INPUT.items()):
-                if v_dict.get("mode") == "legal_upload_dir" and v_dict.get("order_id") == order.id:
-                    pending_entry = v_dict
-                    _PENDING_STAFF_INPUT.pop(k_tup, None)
-                    break
-        else:
-            _PENDING_STAFF_INPUT.pop((chat_id, user_id), None)
+            await query.answer("⚠️ Не знайдено завантажених файлів для цієї сесії. Натисніть кнопку завантаження ще раз.", show_alert=True)
+            return
 
-        files_to_send = (pending_entry or {}).get("files", [])
+        files_to_send = list((pending_entry or {}).get("files", []))
         if not files_to_send:
             await query.answer("⚠️ Не знайдено завантажених файлів. Натисніть кнопку завантаження ще раз.", show_alert=True)
             return
 
-        new_status = (
-            order.status
-            if order.status in ("vehicle_assigned", "completed")
-            else ("paid_confirmed" if order.accounting_approved_by else "legal_approved")
-        )
-        await db.update_rental_order_fields(
-            order.id,
-            {
+        updated_order, became_activated = await db.approve_rental_department(
+            order_id=order.id,
+            department="legal",
+            actor_name=actor_name,
+            extra_updates={
                 "countersigned_files_json": json.dumps(files_to_send, ensure_ascii=False),
-                "legal_approved_by": actor_name,
-                "legal_approved_at": now_dt,
-                "status": new_status,
             },
         )
+        if not updated_order:
+            await query.answer("❌ Замовлення не знайдено.", show_alert=True)
+            return
+
         file_names_str = ", ".join(f.get("file_name", "файл") for f in files_to_send)
         await db.add_rental_audit_log(
             order_id=order.id,
@@ -1339,30 +1505,38 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
 
         try:
             await query.edit_message_text(
-                f"✅ <b>Двосторонньо підписаний Договір № {order.contract_number} ({len(files_to_send)} файл(ів)) успішно надіслано клієнту ({order.company_name or order.user_full_name})!</b>",
+                f"✅ <b>Двосторонньо підписаний Договір № {order.contract_number} ({len(files_to_send)} файл(ів)) успішно надіслано клієнту ({html.escape(str(order.company_name or order.user_full_name))})!</b>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
             pass
 
-        await _notify_depot_if_order_activated(context, order.id)
+        if became_activated:
+            await _notify_depot_if_order_activated(context, order.id)
         return
 
     if action == "legal_revision":
+        if order.status in ("vehicle_assigned", "completed"):
+            await query.answer("⚠️ Неможливо повернути на правки: вагон уже призначено.", show_alert=True)
+            return
         target_thread = thread_id if thread_id is not None else get_staff_topic_thread_id("legal")
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-            "mode": "legal_revision",
-            "order_id": order.id,
-            "thread_id": target_thread,
-            "dept_label": TOPIC_TITLES_UA["legal"],
-            "topic_key": "legal",
-        }
+        _set_pending_staff_input(
+            chat_id,
+            target_thread,
+            user_id,
+            {
+                "mode": "legal_revision",
+                "order_id": order.id,
+                "dept_label": TOPIC_TITLES_UA["legal"],
+                "topic_key": "legal",
+            },
+        )
         await query.answer("Введіть зауваження Юрвідділу у чат теми")
         rev_kwargs: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": (
                 f"⚠️ <b>Повернення Договору №{order.contract_number} на доопрацювання (правки):</b>\n\n"
-                f"Замовник: <b>{order.company_name or order.user_full_name}</b>\n"
+                f"Замовник: <b>{html.escape(str(order.company_name or order.user_full_name))}</b>\n"
                 f"Напишіть одним повідомленням у цю тему перелік зауважень для замовника "
                 f"(перед відправкою бот покаже попередній перегляд для підтвердження)."
             ),
@@ -1378,7 +1552,9 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
 
     # --- ЕТАП 3Б: БУХГАЛТЕРІЯ — ПОПЕРЕДЖЕННЯ ПЕРЕД ПІДТВЕРДЖЕННЯМ ОПЛАТИ ---
     if action == "acc_ok":
-        from services.rental_documents_service import format_money_ua
+        if order.accounting_approved_by:
+            await query.answer("✅ Оплату за цим договором вже підтверджено раніше.", show_alert=True)
+            return
         target_acc_thread = thread_id if thread_id is not None else get_staff_topic_thread_id("accounting")
         await query.answer("Перевірте реквізити договору перед підтвердженням оплати")
         warn_text = (
@@ -1386,8 +1562,8 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"Будь ласка, переконайтеся, що зарахування коштів відповідає саме цій заявці:\n"
             f"• 📄 <b>Номер договору:</b> <b>№ {order.contract_number}</b>\n"
-            f"• 👤 <b>Платник (Замовник):</b> <b>{order.company_name or order.user_full_name}</b>\n"
-            f"• 🪪 <b>РНОКПП / ЄДРПОУ:</b> <code>{order.user_tax_id or '—'}</code>\n"
+            f"• 👤 <b>Платник (Замовник):</b> <b>{html.escape(str(order.company_name or order.user_full_name))}</b>\n"
+            f"• 🪪 <b>РНОКПП / ЄДРПОУ:</b> <code>{html.escape(str(order.user_tax_id or '—'))}</code>\n"
             f"• 💰 <b>Сума за договором:</b> <b>{format_money_ua(order.total_price_uah)} грн</b> (з ПДВ 20%)\n"
             f"• 📅 <b>Дата та час рейсу:</b> {order.rental_date} о {order.rental_time_slot or '—'}\n\n"
             f"Ви дійсно підтверджуєте зарахування <b>{format_money_ua(order.total_price_uah)} грн</b> за Договором <b>№ {order.contract_number}</b>?"
@@ -1417,21 +1593,15 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             await query.answer("✅ Оплату за цим договором вже було підтверджено раніше.", show_alert=True)
             return
 
-        if order.status in ("vehicle_assigned", "completed"):
-            next_acc_status = order.status
-        elif order.legal_approved_by:
-            next_acc_status = "paid_confirmed"
-        else:
-            next_acc_status = "payment_confirmed_awaiting_legal"
-
-        await db.update_rental_order_fields(
-            order.id,
-            {
-                "accounting_approved_by": actor_name,
-                "accounting_approved_at": now_dt,
-                "status": next_acc_status,
-            },
+        updated_order, became_activated = await db.approve_rental_department(
+            order_id=order.id,
+            department="accounting",
+            actor_name=actor_name,
         )
+        if not updated_order:
+            await query.answer("❌ Замовлення не знайдено.", show_alert=True)
+            return
+
         await db.book_rental_slot_by_order(order.id)
         await db.add_rental_audit_log(
             order_id=order.id,
@@ -1439,7 +1609,7 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             actor_name=actor_name,
             actor_role="💳 Бухгалтерія",
             action="PAYMENT_CONFIRMED",
-            details=f"Підтверджено зарахування {order.total_price_uah:.2f} грн за реквізитами IBAN (Договір №{order.contract_number})",
+            details=f"Підтверджено зарахування {format_money_ua(order.total_price_uah)} грн за реквізитами IBAN (Договір №{order.contract_number})",
         )
         await query.answer("✅ Оплату IBAN за договором підтверджено!")
         await post_or_update_staff_order_card(context, order.id)
@@ -1447,12 +1617,12 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         safe_actor = html.escape(str(actor_name))
         try:
             await query.edit_message_text(
-                f"✅ <b>Оплату {order.total_price_uah:.2f} грн за Договором № {order.contract_number} ({safe_customer}) офіційно підтверджено Бухгалтерією ({safe_actor})!</b>",
+                f"✅ <b>Оплату {format_money_ua(order.total_price_uah)} грн за Договором № {order.contract_number} ({safe_customer}) офіційно підтверджено Бухгалтерією ({safe_actor})!</b>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
             pass
-        if order.legal_approved_by:
+        if updated_order.legal_approved_by:
             next_client_hint = (
                 f"Як тільки у Депо <b>{order.depot_code}</b> буде призначено бортовий номер вагона та водія, "
                 f"Ви отримаєте електронний посадковий талон та пам'ятку з правилами безпеки."
@@ -1466,31 +1636,36 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             await context.bot.send_message(
                 chat_id=order.user_id,
                 text=(
-                    f"💳 <b>Бухгалтерія КП «ОМЕТ» підтвердила зарахування оплати ({order.total_price_uah:.2f} грн) за Договором № {order.contract_number}!</b>\n\n"
+                    f"💳 <b>Бухгалтерія КП «ОМЕТ» підтвердила зарахування оплати ({format_money_ua(order.total_price_uah)} грн) за Договором № {order.contract_number}!</b>\n\n"
                     f"{next_client_hint}"
                 ),
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
             pass
-        await _notify_depot_if_order_activated(context, order.id)
+        if became_activated:
+            await _notify_depot_if_order_activated(context, order.id)
         return
 
     # --- КОМЕНТАРІ ВІД ПІДРОЗДІЛІВ ДО КЛІЄНТА (З ПОПЕРЕДНІМ УТОЧНЕННЯМ) ---
     if action in ("comment_client", "comment_internal"):
         dept_label = _resolve_department_label(topic_key_arg, thread_id)
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-            "mode": action,
-            "order_id": order.id,
-            "topic_key": topic_key_arg or "vuptap",
-            "dept_label": dept_label,
-            "thread_id": thread_id,
-        }
+        _set_pending_staff_input(
+            chat_id,
+            thread_id,
+            user_id,
+            {
+                "mode": action,
+                "order_id": order.id,
+                "topic_key": topic_key_arg or "vuptap",
+                "dept_label": dept_label,
+            },
+        )
         if action == "comment_client":
             await query.answer("Напишіть повідомлення для клієнта у чат")
             prompt_txt = (
                 f"💬 <b>Повідомлення клієнту від підрозділу «{dept_label}» (Договір №{order.contract_number}):</b>\n\n"
-                f"Напишіть наступним повідомленням у цю тему текст для замовника (<b>{order.company_name or order.user_full_name}</b>).\n"
+                f"Напишіть наступним повідомленням у цю тему текст для замовника (<b>{html.escape(str(order.company_name or order.user_full_name))}</b>).\n"
                 f"<i>Перед відправкою бот обов'язково покаже Вам текст для фінального підтвердження.</i>"
             )
         else:
@@ -1515,17 +1690,22 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
 
     if action == "retry_send_msg":
         dept_label = _resolve_department_label(topic_key_arg, thread_id)
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-            "mode": "comment_client",
-            "order_id": order.id,
-            "topic_key": topic_key_arg or "vuptap",
-            "dept_label": dept_label,
-            "thread_id": thread_id,
-        }
+        preserved_mode = "legal_revision" if submode_arg == "legal_revision" else "comment_client"
+        _set_pending_staff_input(
+            chat_id,
+            thread_id,
+            user_id,
+            {
+                "mode": preserved_mode,
+                "order_id": order.id,
+                "topic_key": topic_key_arg or "vuptap",
+                "dept_label": dept_label,
+            },
+        )
         await query.answer("Введіть новий текст повідомлення")
         try:
             await query.edit_message_text(
-                f"✏️ Введіть новий текст повідомлення для клієнта <b>{order.company_name or order.user_full_name}</b> за Договором <b>№ {order.contract_number}</b>:",
+                f"✏️ Введіть новий текст повідомлення для клієнта <b>{html.escape(str(order.company_name or order.user_full_name))}</b> за Договором <b>№ {order.contract_number}</b>:",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("❌ Скасувати", callback_data=f"rental_staff:cancel_pending:{order.id}")]
@@ -1536,16 +1716,9 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         return
 
     if action == "confirm_send_msg":
-        pending_msg = _PENDING_STAFF_INPUT.pop((chat_id, user_id), None)
+        pending_msg = _pop_pending_staff_input(chat_id, thread_id, user_id)
         if not pending_msg or pending_msg.get("order_id") != order.id:
-            for k_tup, v_dict in list(_PENDING_STAFF_INPUT.items()):
-                if v_dict.get("mode") == "awaiting_msg_confirm" and v_dict.get("order_id") == order.id:
-                    pending_msg = v_dict
-                    _PENDING_STAFF_INPUT.pop(k_tup, None)
-                    break
-
-        if not pending_msg:
-            await query.answer("⚠️ Чернетку повідомлення не знайдено.", show_alert=True)
+            await query.answer("⚠️ Чернетку повідомлення не знайдено або час сесії вичерпано.", show_alert=True)
             return
 
         submode = pending_msg.get("submode", "comment_client")
@@ -1561,6 +1734,9 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
                     "status": "revision_requested",
                     "legal_approved_by": None,
                     "legal_approved_at": None,
+                    "signed_file_id": None,
+                    "signed_file_name": None,
+                    "signed_files_json": "[]",
                 },
             )
             await db.add_rental_audit_log(
@@ -1638,8 +1814,8 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             pass
         return
 
-    # --- ЕТАП 4: ПІДТВЕРДЖЕННЯ ЗАЯВКИ В ДЕПО (ПРИЗНАЧЕННЯ БОРТОВОГО № ВАГОНА ТА ПІБ ВОДІЯ) ---
-    if action == "depot_assign":
+    # --- ЕТАП 4: ПІДТВЕРДЖЕННЯ ЗАЯВКИ В ДЕПО (ПРИЗНАЧЕННЯ БОРТОВОГО № ВАГОНА ТА ПІБ ВОДІЯ З ПРЕВ'Ю) ---
+    if action in ("depot_assign", "retry_depot_assign"):
         if not (order.legal_approved_by and order.accounting_approved_by) and not order.assigned_board_number:
             await query.answer(
                 "⛔ Призначення вагона та водія відкривається лише ПІСЛЯ підпису Директора (Юрвідділ) та підтвердження оплати IBAN (Бухгалтерія).",
@@ -1647,20 +1823,25 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
             )
             return
         target_depot_thread = thread_id if thread_id is not None else get_staff_topic_thread_id("depot")
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-            "mode": "depot",
-            "order_id": order.id,
-        }
+        _set_pending_staff_input(
+            chat_id,
+            target_depot_thread,
+            user_id,
+            {
+                "mode": "depot",
+                "order_id": order.id,
+            },
+        )
         await query.answer("Введіть бортовий номер та ПІБ водія у чат")
         depot_prompt_kwargs: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": (
                 f"🚋 <b>Підтвердження заявки по Договору №{order.contract_number} ({order.depot_code}):</b>\n"
-                f"Замовник: <b>{order.company_name or order.user_full_name}</b> | Дата: <b>{order.rental_date} о {order.rental_time_slot}</b>\n\n"
-                f"Надішліть одним повідомленням через кому:\n"
+                f"Замовник: <b>{html.escape(str(order.company_name or order.user_full_name))}</b> | Дата: <b>{order.rental_date} о {order.rental_time_slot}</b>\n\n"
+                f"Надішліть одним повідомленням (через кому або з нового рядка):\n"
                 f"<code>Бортовий №, ПІБ водія, Телефон водія</code>\n"
                 f"Наприклад: <code>914, Коваленко Олександр Петрович, +380501112233</code>\n\n"
-                f"<i>Бот автоматично згенерує Посадковий талон PDF та надішле клієнту Правила поведінки і пожежної безпеки.</i>"
+                f"<i>Перед відправкою Посадкового талону клієнту бот покаже попередній перегляд для перевірки!</i>"
             ),
             "parse_mode": ParseMode.HTML,
             "reply_markup": InlineKeyboardMarkup([
@@ -1670,6 +1851,99 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
         if target_depot_thread is not None:
             depot_prompt_kwargs["message_thread_id"] = target_depot_thread
         await context.bot.send_message(**depot_prompt_kwargs)
+        return
+
+    if action == "confirm_depot_assign":
+        pending_depot = _pop_pending_staff_input(chat_id, thread_id, user_id)
+        if not pending_depot or pending_depot.get("order_id") != order.id or pending_depot.get("mode") != "awaiting_depot_confirm":
+            await query.answer("⚠️ Чернетку призначення вагона не знайдено або час сесії вичерпано.", show_alert=True)
+            return
+
+        board_num = str(pending_depot.get("board_num") or "").strip()
+        driver_name = str(pending_depot.get("driver_name") or "").strip()
+        driver_phone = str(pending_depot.get("driver_phone") or "Через диспетчера депо").strip()
+
+        updated_order = await db.update_rental_order_fields(
+            order.id,
+            {
+                "assigned_board_number": board_num,
+                "assigned_driver_name": driver_name,
+                "assigned_driver_phone": driver_phone,
+                "depot_assigned_by": actor_name,
+                "depot_assigned_at": datetime.datetime.now(),
+                "status": "vehicle_assigned",
+            },
+        )
+        await db.add_rental_audit_log(
+            order_id=order.id,
+            actor_id=user_id,
+            actor_name=actor_name,
+            actor_role=f"🚋 Депо {order.depot_code}",
+            action="VEHICLE_ASSIGNED",
+            details=f"Заявку підтверджено: призначено борт №{board_num}, водій: {driver_name} ({driver_phone})",
+        )
+        await query.answer("✅ Заявку підтверджено! Посадковий талон надсилається клієнту.")
+        await post_or_update_staff_order_card(context, order.id)
+
+        if updated_order:
+            safety_dt = getattr(updated_order, "safety_accepted_at", None)
+            safety_str = safety_dt.strftime("%d.%m.%Y о %H:%M") if safety_dt else "Підтверджено електронно"
+            pass_pdf = generate_rental_boarding_pass_pdf(
+                {
+                    "contract_number": updated_order.contract_number,
+                    "order_uid": updated_order.order_uid,
+                    "rental_date": updated_order.rental_date,
+                    "rental_time_slot": updated_order.rental_time_slot or "за графіком",
+                    "pickup_stop": updated_order.pickup_stop,
+                    "dropoff_stop": updated_order.dropoff_stop,
+                    "wagon_type": updated_order.wagon_type,
+                    "assigned_board_number": updated_order.assigned_board_number,
+                    "assigned_driver_name": updated_order.assigned_driver_name,
+                    "assigned_driver_phone": updated_order.assigned_driver_phone,
+                    "user_full_name": updated_order.user_full_name,
+                    "company_name": updated_order.company_name,
+                    "user_phone": updated_order.user_phone,
+                    "extra_services_json": updated_order.extra_services_json,
+                    "safety_accepted_at": safety_str,
+                }
+            )
+            official_num = format_official_contract_number(updated_order.contract_number)
+            try:
+                with open(pass_pdf, "rb") as pf:
+                    await context.bot.send_document(
+                        chat_id=updated_order.user_id,
+                        document=pf,
+                        filename=os.path.basename(pass_pdf),
+                        caption=(
+                            f"🎫 <b>ЕЛЕКТРОННИЙ ПОСАДКОВИЙ ТАЛОН ЗА ДОГОВОРОМ № {html.escape(official_num)}</b>\n\n"
+                            f"🚋 <b>Рухомий склад:</b> {html.escape(str(updated_order.wagon_type))}\n"
+                            f"🔢 <b>Бортовий номер:</b> <b>№ {html.escape(board_num)}</b>\n"
+                            f"👨‍✈️ <b>Водій:</b> {html.escape(driver_name)} (тел.: <code>{html.escape(driver_phone)}</code>)\n"
+                            f"📅 <b>Подача на зупинку «{html.escape(str(updated_order.pickup_stop))}»:</b> {updated_order.rental_date} о {updated_order.rental_time_slot}\n\n"
+                            f"Покажіть цей електронний посадковий талон водієві під час посадки."
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+            except Exception as send_err:
+                logger.warning(f"Не вдалося надіслати посадковий талон клієнту: {send_err}")
+            finally:
+                try:
+                    if pass_pdf and os.path.exists(pass_pdf):
+                        os.remove(pass_pdf)
+                except Exception:
+                    pass
+
+            await send_safety_and_behavior_rules_to_client(context, updated_order)
+
+        try:
+            await query.edit_message_text(
+                f"✅ <b>Заявку по Договору №{order.contract_number} підтверджено!</b>\n"
+                f"Борт <b>№{html.escape(board_num)}</b> та водія <b>{html.escape(driver_name)}</b> (<code>{html.escape(driver_phone)}</code>) призначено.\n"
+                f"Клієнту автоматично надіслано електронний посадковий талон та Правила поведінки і пожежної безпеки.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
         return
 
     if action == "complete":
@@ -1692,12 +1966,12 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
                     f"🏁 <b>Рейс успішно виконано!</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"Договір: <b>№ {order.contract_number}</b>\n"
-                    f"Замовник: {order.user_full_name} ({order.user_phone})\n"
-                    f"Вагон: <b>{order.wagon_type}</b> (борт №{order.assigned_board_number or '—'})\n"
-                    f"Водій: <b>{order.assigned_driver_name or '—'}</b>\n"
+                    f"Замовник: {html.escape(str(order.company_name or order.user_full_name))} ({html.escape(str(order.user_phone))})\n"
+                    f"Вагон: <b>{html.escape(str(order.wagon_type))}</b> (борт №{html.escape(str(order.assigned_board_number or '—'))})\n"
+                    f"Водій: <b>{html.escape(str(order.assigned_driver_name or '—'))}</b>\n"
                     f"Дата та час: <b>{order.rental_date} о {order.rental_time_slot or '—'}</b>\n"
-                    f"Маршрут: {order.pickup_stop} ➡️ {order.dropoff_stop}\n"
-                    f"Сума договору: <b>{float(order.total_price_uah or 0):.2f} грн</b>"
+                    f"Маршрут: {html.escape(str(order.pickup_stop))} ➡️ {html.escape(str(order.dropoff_stop))}\n"
+                    f"Сума договору: <b>{format_money_ua(float(order.total_price_uah or 0))} грн</b>"
                 ),
             )
         except Exception:
@@ -1725,8 +1999,8 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
                     f"🚫 <b>Замовлення скасовано!</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"Договір: <b>№ {order.contract_number}</b>\n"
-                    f"Замовник: {order.user_full_name} ({order.user_phone})\n"
-                    f"Вагон: <b>{order.wagon_type}</b>\n"
+                    f"Замовник: {html.escape(str(order.company_name or order.user_full_name))} ({html.escape(str(order.user_phone))})\n"
+                    f"Вагон: <b>{html.escape(str(order.wagon_type))}</b>\n"
                     f"Часовий слот ({order.rental_date} {order.rental_time_slot or ''}) звільнено та повернуто у вільний пул."
                 ),
             )
@@ -1752,10 +2026,10 @@ async def handle_rental_staff_callback(update: Update, context: ContextTypes.DEF
 
 async def handle_staff_group_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """
-    Обробляє:
+    Обробляє введення виключно у закритій штабній групі (з ізоляцією за thread_id та TTL):
     1) Пропозицію вільного часу на дату від Депо ('depot_propose_times')
     2) Пакетне завантаження двосторонньо підписаного договору від Юрвідділу ('legal_upload_dir') з попередженням
-    3) Ввід бортового номера та водія від Депо ('depot') з відправкою Посадкового талона + Правил безпеки
+    3) Ввід бортового номера та водія від Депо ('depot') з валідацією та попереднім переглядом
     4) Повідомлення та зауваження клієнту ('comment_client', 'legal_revision', 'Reply: Коментар:') із попереднім підтвердженням.
     """
     msg = update.message
@@ -1770,15 +2044,23 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
     chat_id = update.effective_chat.id
     user = update.effective_user
     user_id = user.id
+    thread_id = getattr(msg, "message_thread_id", None)
+
+    # Сувора авторизація: лише штабна група КП «ОМЕТ» (усуває SEC-02 IDOR через Reply Коментар:)
+    if chat_id != get_active_staff_chat_id():
+        return False
+    if not is_rental_staff_member(user_id, chat_id):
+        return False
+
     actor_name = user.full_name or user.username or str(user_id)
     text = raw_text.strip()
 
-    pending = _PENDING_STAFF_INPUT.get((chat_id, user_id))
+    pending = _get_pending_staff_input(chat_id, thread_id, user_id)
     if pending:
         mode = pending.get("mode")
 
         if mode == "depot_add_slot":
-            del _PENDING_STAFF_INPUT[(chat_id, user_id)]
+            _pop_pending_staff_input(chat_id, thread_id, user_id)
             m = re.match(r"^(\d{2}\.\d{2}\.\d{4})[\s,]+(.+)$", text)
             if not m:
                 await msg.reply_text(
@@ -1788,18 +2070,45 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                 )
                 return True
             target_date = m.group(1).strip()
-            raw_times = m.group(2).strip()
-            valid_slots = re.findall(r"\b\d{1,2}:\d{2}\b", raw_times)
-            if not valid_slots:
+            try:
+                parsed_date = datetime.datetime.strptime(target_date, "%d.%m.%Y").date()
+            except ValueError:
                 await msg.reply_text(
-                    "⚠️ Не знайдено жодного коректного часу (формат ГГ:ХХ). Наприклад: <code>10:00, 14:00</code>.",
+                    f"⚠️ Неіснуюча календарна дата <code>{html.escape(target_date)}</code>. Використовуйте формат <code>ДД.ММ.РРРР</code>.",
                     parse_mode=ParseMode.HTML,
                 )
                 return True
+            if parsed_date < datetime.date.today():
+                await msg.reply_text(
+                    f"⚠️ Дата <code>{html.escape(target_date)}</code> уже в минулому. Вкажіть актуальну майбутню дату.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+
+            raw_times = m.group(2).strip()
+            raw_matches = re.findall(r"\b(\d{1,2}):(\d{2})\b", raw_times)
+            valid_slots: List[str] = []
+            invalid_slots: List[str] = []
+            for h_str, m_str in raw_matches:
+                h_val, m_val = int(h_str), int(m_str)
+                if 6 <= h_val <= 22 and 0 <= m_val <= 59 and not (h_val == 22 and m_val > 0):
+                    norm_sl = f"{h_val:02d}:{m_val:02d}"
+                    if norm_sl not in valid_slots:
+                        valid_slots.append(norm_sl)
+                else:
+                    invalid_slots.append(f"{h_str}:{m_str}")
+
+            if not valid_slots or invalid_slots:
+                await msg.reply_text(
+                    "⚠️ Некоректний час (допустимий діапазон 06:00–22:00). Наприклад: <code>15.05.2026 10:00, 14:00</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+
             added = await db.add_rental_slots(
                 rental_date=target_date,
                 slot_times=valid_slots,
-                transport_type="retro_tram",
+                transport_type="TRAM",
                 added_by_id=user_id,
                 added_by_name=actor_name,
             )
@@ -1826,7 +2135,7 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
         order_id = int(pending["order_id"])
         order = await db.get_rental_order(order_id)
         if not order:
-            _PENDING_STAFF_INPUT.pop((chat_id, user_id), None)
+            _pop_pending_staff_input(chat_id, thread_id, user_id)
             await msg.reply_text("❌ Замовлення не знайдено.")
             return True
 
@@ -1840,22 +2149,30 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                 return True
 
             files_list = pending.setdefault("files", [])
+            if len(files_list) >= 10:
+                await msg.reply_text(
+                    "⚠️ Досягнуто максимуму 10 файлів у пакеті. Натисніть кнопку підтвердження або очистіть пакет.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+
             if has_doc:
                 f_id = msg.document.file_id
-                f_name = msg.document.file_name or f"Contract_{order.contract_number}_Director.pdf"
+                f_name = sanitize_safe_filename(msg.document.file_name or f"Contract_{order.contract_number}_Director.pdf")
                 files_list.append({"file_id": f_id, "file_name": f_name, "is_photo": False})
             else:
                 f_id = msg.photo[-1].file_id
                 f_name = f"Scan_{order.contract_number}_Director_{len(files_list) + 1}.jpg"
                 files_list.append({"file_id": f_id, "file_name": f_name, "is_photo": True})
+            pending["expires_at"] = time.monotonic() + _PENDING_INPUT_TTL_SEC
 
-            names_bullet = "\n".join(f"   {i}. <code>{x['file_name']}</code>" for i, x in enumerate(files_list, start=1))
+            names_bullet = "\n".join(f"   {i}. <code>{html.escape(str(x['file_name']))}</code>" for i, x in enumerate(files_list, start=1))
             warn_text = (
                 f"⚠️ <b>ПЕРЕВІРКА ПЕРЕД ВІДПРАВКОЮ ДОГОВОРУ КЛІЄНТУ (ЗАХИСТ ВІД ПЛУТАНИНИ)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"Переконайтеся, що завантажений Вами договір належить саме цьому замовленню:\n"
                 f"• 📄 <b>Номер договору:</b> <b>№ {order.contract_number}</b>\n"
-                f"• 👤 <b>Замовник:</b> <b>{order.company_name or order.user_full_name}</b> ({order.user_phone})\n"
+                f"• 👤 <b>Замовник:</b> <b>{html.escape(str(order.company_name or order.user_full_name))}</b> ({html.escape(str(order.user_phone))})\n"
                 f"• 📅 <b>Дата та час рейсу:</b> {order.rental_date} о {order.rental_time_slot or '—'}\n"
                 f"• 📎 <b>Додані файли ({len(files_list)} шт.):</b>\n{names_bullet}\n\n"
                 f"<i>Ви можете надіслати ще один файл у цей пакет або натиснути кнопку підтвердження нижче:</i>"
@@ -1880,18 +2197,24 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
 
         # --- ПОВІДОМЛЕННЯ ТА ЗАУВАЖЕННЯ КЛІЄНТУ (СПОЧАТКУ ПОКАЗУЄМО ПРЕВ'Ю ДЛЯ ПІДТВЕРДЖЕННЯ) ---
         if mode in ("comment_client", "legal_revision"):
-            dept_label = pending.get("dept_label") or _resolve_department_label(pending.get("topic_key"), getattr(msg, "message_thread_id", None))
+            dept_label = pending.get("dept_label") or _resolve_department_label(pending.get("topic_key"), thread_id)
             doc_file_id = msg.document.file_id if has_doc else None
             msg_body = text or "Надіслано файл від підрозділу КП «ОМЕТ»"
-            _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-                "mode": "awaiting_msg_confirm",
-                "submode": mode,
-                "order_id": order.id,
-                "text": msg_body,
-                "dept_label": dept_label,
-                "topic_key": pending.get("topic_key") or "vuptap",
-                "doc_file_id": doc_file_id,
-            }
+            t_key_val = pending.get("topic_key") or "vuptap"
+            _set_pending_staff_input(
+                chat_id,
+                thread_id,
+                user_id,
+                {
+                    "mode": "awaiting_msg_confirm",
+                    "submode": mode,
+                    "order_id": order.id,
+                    "text": msg_body,
+                    "dept_label": dept_label,
+                    "topic_key": t_key_val,
+                    "doc_file_id": doc_file_id,
+                },
+            )
             preview_title = (
                 "⚠️ ПЕРЕВІРКА ЗАУВАЖЕНЬ ЮРВІДДІЛУ ПЕРЕД ВІДПРАВКОЮ КЛІЄНТУ"
                 if mode == "legal_revision"
@@ -1901,7 +2224,7 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                 f"<b>{preview_title}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"• 📄 <b>Договір:</b> <b>№ {order.contract_number}</b>\n"
-                f"• 👤 <b>Отримувач:</b> <b>{order.company_name or order.user_full_name}</b> ({order.user_phone})\n"
+                f"• 👤 <b>Отримувач:</b> <b>{html.escape(str(order.company_name or order.user_full_name))}</b> ({html.escape(str(order.user_phone))})\n"
                 f"• 🏛️ <b>Від підрозділу:</b> {dept_label}\n\n"
                 f"💬 <b>Текст повідомлення:</b>\n"
                 f"<i>«{html.escape(msg_body)}»</i>\n\n"
@@ -1917,7 +2240,7 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                 [
                     InlineKeyboardButton(
                         "✏️ Ввести інший текст",
-                        callback_data=f"rental_staff:retry_send_msg:{order.id}:{pending.get('topic_key') or 'vuptap'}",
+                        callback_data=f"rental_staff:retry_send_msg:{order.id}:{t_key_val}:{mode}",
                     )
                 ],
                 [InlineKeyboardButton("❌ Скасувати", callback_data=f"rental_staff:cancel_pending:{order.id}")],
@@ -1925,10 +2248,10 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
             await msg.reply_text(preview_text, reply_markup=preview_kb, parse_mode=ParseMode.HTML)
             return True
 
-        _PENDING_STAFF_INPUT.pop((chat_id, user_id), None)
+        _pop_pending_staff_input(chat_id, thread_id, user_id)
 
         if mode == "comment_internal":
-            dept_label = pending.get("dept_label") or _resolve_department_label(pending.get("topic_key"), getattr(msg, "message_thread_id", None))
+            dept_label = pending.get("dept_label") or _resolve_department_label(pending.get("topic_key"), thread_id)
             await db.add_rental_audit_log(
                 order_id=order.id,
                 actor_id=user_id,
@@ -1972,7 +2295,7 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                     invalid_slots.append(f"{h_str}:{m_str}")
 
             if not valid_slots or invalid_slots:
-                _PENDING_STAFF_INPUT[(chat_id, user_id)] = pending
+                _set_pending_staff_input(chat_id, thread_id, user_id, pending)
                 bad_hint = (
                     f" Некоректні значення: <code>{html.escape(', '.join(invalid_slots))}</code>."
                     if invalid_slots
@@ -1985,11 +2308,16 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                 )
                 return True
 
-            _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-                "mode": "awaiting_slots_confirm",
-                "order_id": order.id,
-                "slots": valid_slots,
-            }
+            _set_pending_staff_input(
+                chat_id,
+                thread_id,
+                user_id,
+                {
+                    "mode": "awaiting_slots_confirm",
+                    "order_id": order.id,
+                    "slots": valid_slots,
+                },
+            )
             safe_customer = html.escape(str(order.company_name or order.user_full_name))
             preview_slots_text = (
                 f"🧐 <b>ПЕРЕВІРКА ПЕРЕД ВІДПРАВКОЮ ПРОПОЗИЦІЇ ЧАСУ КЛІЄНТУ</b>\n"
@@ -2018,84 +2346,65 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
             await msg.reply_text(preview_slots_text, reply_markup=preview_slots_kb, parse_mode=ParseMode.HTML)
             return True
 
-        # --- ЕТАП 4: ДЕПО ПРИЗНАЧАЄ БОРТ І ВОДІЯ -> ПОСАДКОВИЙ ТАЛОН + ПРАВИЛА ПОВЕДІНКИ ТА ПБ ---
+        # --- ЕТАП 4: ДЕПО ПРИЗНАЧАЄ БОРТ І ВОДІЯ (ПАРСИНГ КОМ/НОВИХ РЯДКІВ + ВАЛІДАЦІЯ + ПРЕВ'Ю) ---
         if mode == "depot":
-            chunks = [c.strip() for c in text.split(",") if c.strip()]
-            board_num = chunks[0] if len(chunks) >= 1 else text
-            driver_name = chunks[1] if len(chunks) >= 2 else "Черговий водій-інструктор"
+            chunks = [c.strip() for c in re.split(r"[,;\n]+", text) if c.strip()]
+            if len(chunks) < 2 or len(chunks[0]) > 24 or len(chunks[1]) < 3:
+                _set_pending_staff_input(chat_id, thread_id, user_id, pending)
+                await msg.reply_text(
+                    "⚠️ <b>Некоректний формат даних екіпажу.</b>\n"
+                    "Вкажіть щонайменше <b>Бортовий №</b> та <b>ПІБ водія</b> через кому або з нового рядка:\n"
+                    "<code>914, Коваленко Олександр Петрович, +380501112233</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+
+            board_num = chunks[0]
+            driver_name = chunks[1]
             driver_phone = chunks[2] if len(chunks) >= 3 else "Через диспетчера депо"
 
-            updated_order = await db.update_rental_order_fields(
-                order.id,
+            _set_pending_staff_input(
+                chat_id,
+                thread_id,
+                user_id,
                 {
-                    "assigned_board_number": board_num,
-                    "assigned_driver_name": driver_name,
-                    "assigned_driver_phone": driver_phone,
-                    "depot_assigned_by": actor_name,
-                    "depot_assigned_at": datetime.datetime.now(),
-                    "status": "vehicle_assigned",
+                    "mode": "awaiting_depot_confirm",
+                    "order_id": order.id,
+                    "board_num": board_num,
+                    "driver_name": driver_name,
+                    "driver_phone": driver_phone,
                 },
             )
-            await db.add_rental_audit_log(
-                order_id=order.id,
-                actor_id=user_id,
-                actor_name=actor_name,
-                actor_role=f"🚋 Депо {order.depot_code}",
-                action="VEHICLE_ASSIGNED",
-                details=f"Заявку підтверджено: призначено борт №{board_num}, водій: {driver_name} ({driver_phone})",
+            preview_depot_text = (
+                f"🧐 <b>ПЕРЕВІРКА ДАНИХ ЕКІПАЖУ ПЕРЕД ВИДАЧЕЮ ПОСАДКОВОГО ТАЛОНУ</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"• 📄 <b>Договір:</b> <b>№ {order.contract_number}</b>\n"
+                f"• 👤 <b>Замовник:</b> {html.escape(str(order.company_name or order.user_full_name))}\n"
+                f"• 📅 <b>Подача:</b> {order.rental_date} о {order.rental_time_slot or '—'}\n"
+                f"• 🔢 <b>Бортовий № вагона:</b> <b>{html.escape(board_num)}</b>\n"
+                f"• 👨‍✈️ <b>Водій:</b> <b>{html.escape(driver_name)}</b>\n"
+                f"• 📞 <b>Телефон водія:</b> <code>{html.escape(driver_phone)}</code>\n\n"
+                f"Підтвердити призначення та надіслати клієнту Посадковий талон і Правила безпеки?"
             )
-            await post_or_update_staff_order_card(context, order.id)
-
-            if updated_order:
-                safety_dt = getattr(updated_order, "safety_accepted_at", None)
-                safety_str = safety_dt.strftime("%d.%m.%Y о %H:%M") if safety_dt else "Підтверджено електронно"
-                pass_pdf = generate_rental_boarding_pass_pdf(
-                    {
-                        "contract_number": updated_order.contract_number,
-                        "order_uid": updated_order.order_uid,
-                        "rental_date": updated_order.rental_date,
-                        "rental_time_slot": updated_order.rental_time_slot or "за графіком",
-                        "pickup_stop": updated_order.pickup_stop,
-                        "dropoff_stop": updated_order.dropoff_stop,
-                        "wagon_type": updated_order.wagon_type,
-                        "assigned_board_number": updated_order.assigned_board_number,
-                        "assigned_driver_name": updated_order.assigned_driver_name,
-                        "assigned_driver_phone": updated_order.assigned_driver_phone,
-                        "user_full_name": updated_order.user_full_name,
-                        "user_phone": updated_order.user_phone,
-                        "safety_accepted_at": safety_str,
-                    }
-                )
-                try:
-                    with open(pass_pdf, "rb") as pf:
-                        await context.bot.send_document(
-                            chat_id=updated_order.user_id,
-                            document=pf,
-                            filename=os.path.basename(pass_pdf),
-                            caption=(
-                                f"🎫 <b>ЕЛЕКТРОННИЙ ПОСАДКОВИЙ ТАЛОН ЗА ДОГОВОРОМ № {updated_order.contract_number}</b>\n\n"
-                                f"🚋 <b>Рухомий склад:</b> {updated_order.wagon_type}\n"
-                                f"🔢 <b>Бортовий номер:</b> <b>№ {board_num}</b>\n"
-                                f"👨‍✈️ <b>Водій:</b> {driver_name} (тел.: <code>{driver_phone}</code>)\n"
-                                f"📅 <b>Подача на зупинку «{updated_order.pickup_stop}»:</b> {updated_order.rental_date} о {updated_order.rental_time_slot}\n\n"
-                                f"Покажіть цей талон або QR-код водієві під час посадки."
-                            ),
-                            parse_mode=ParseMode.HTML,
-                        )
-                except Exception as send_err:
-                    logger.warning(f"Не вдалося надіслати посадковий талон клієнту: {send_err}")
-
-                await send_safety_and_behavior_rules_to_client(context, updated_order)
-
-            await msg.reply_text(
-                f"✅ <b>Заявку по Договору №{order.contract_number} підтверджено!</b>\n"
-                f"Борт <b>№{board_num}</b> та водія <b>{driver_name}</b> призначено.\n"
-                f"Клієнту автоматично надіслано електронний посадковий талон та Правила поведінки і пожежної безпеки.",
-                parse_mode=ParseMode.HTML,
-            )
+            preview_depot_kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        f"✅ Підтвердити і надіслати талон (Борт №{board_num[:12]})",
+                        callback_data=f"rental_staff:confirm_depot_assign:{order.id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "✏️ Ввести заново",
+                        callback_data=f"rental_staff:retry_depot_assign:{order.id}",
+                    )
+                ],
+                [InlineKeyboardButton("❌ Скасувати", callback_data=f"rental_staff:cancel_pending:{order.id}")],
+            ])
+            await msg.reply_text(preview_depot_text, reply_markup=preview_depot_kb, parse_mode=ParseMode.HTML)
             return True
 
-    # 2. Перевіряємо Reply на картку замовлення з префіксом 'Коментар:' або 'Інфо:' (також через попередній перегляд!)
+    # 2. Перевіряємо Reply на картку замовлення з префіксом 'Коментар:' або 'Інфо:' (тільки у штабній групі!)
     if msg.reply_to_message and msg.reply_to_message.text:
         m_Prefix = re.match(r"^(?:коментар|інфо|comment|info)\s*:\s*(.+)$", text, flags=re.IGNORECASE | re.DOTALL)
         if m_Prefix:
@@ -2106,16 +2415,21 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                 contract_number = m_contract.group(1)
                 order = await db.get_rental_order_by_contract(contract_number)
                 if order:
-                    dept_label = _resolve_department_label(None, getattr(msg, "message_thread_id", None))
-                    _PENDING_STAFF_INPUT[(chat_id, user_id)] = {
-                        "mode": "awaiting_msg_confirm",
-                        "submode": "comment_client",
-                        "order_id": order.id,
-                        "text": comment_body,
-                        "dept_label": dept_label,
-                        "topic_key": "vuptap",
-                        "doc_file_id": None,
-                    }
+                    dept_label = _resolve_department_label(None, thread_id)
+                    _set_pending_staff_input(
+                        chat_id,
+                        thread_id,
+                        user_id,
+                        {
+                            "mode": "awaiting_msg_confirm",
+                            "submode": "comment_client",
+                            "order_id": order.id,
+                            "text": comment_body,
+                            "dept_label": dept_label,
+                            "topic_key": "vuptap",
+                            "doc_file_id": None,
+                        },
+                    )
                     preview_kb = InlineKeyboardMarkup([
                         [
                             InlineKeyboardButton(
@@ -2129,9 +2443,9 @@ async def handle_staff_group_text_input(update: Update, context: ContextTypes.DE
                         f"🧐 <b>ПЕРЕВІРКА ПОВІДОМЛЕННЯ ПЕРЕД ВІДПРАВКОЮ КЛІЄНТУ</b>\n"
                         f"━━━━━━━━━━━━━━━━━━━━\n"
                         f"• 📄 <b>Договір:</b> <b>№ {order.contract_number}</b>\n"
-                        f"• 👤 <b>Отримувач:</b> {order.company_name or order.user_full_name}\n"
+                        f"• 👤 <b>Отримувач:</b> {html.escape(str(order.company_name or order.user_full_name))}\n"
                         f"• 🏛️ <b>Від підрозділу:</b> {dept_label}\n\n"
-                        f"💬 <b>Текст:</b> <i>«{comment_body}»</i>\n\n"
+                        f"💬 <b>Текст:</b> <i>«{html.escape(comment_body)}»</i>\n\n"
                         f"Надіслати це повідомлення клієнту?",
                         reply_markup=preview_kb,
                         parse_mode=ParseMode.HTML,
@@ -2229,6 +2543,8 @@ async def check_rental_timeouts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         expired_orders = await db.expire_overdue_rental_orders()
         for order in expired_orders:
             await post_or_update_staff_order_card(context, order.id)
+            safe_cust = html.escape(str(order.company_name or order.user_full_name))
+            safe_phone = html.escape(str(order.user_phone))
             try:
                 await send_to_staff_topic(
                     context,
@@ -2237,9 +2553,21 @@ async def check_rental_timeouts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         f"⌛ <b>Замовлення скасовано (тайм-аут 36 годин)!</b>\n"
                         f"━━━━━━━━━━━━━━━━━━━━\n"
                         f"Договір: <b>№ {order.contract_number}</b>\n"
-                        f"Замовник: {order.user_full_name} ({order.user_phone})\n"
+                        f"Замовник: {safe_cust} ({safe_phone})\n"
                         f"Підписаний договір не завантажено у 36-годинний термін.\n"
                         f"Часовий слот ({order.rental_date} {order.rental_time_slot or ''}) автоматично повернено в пул."
+                    ),
+                )
+            except Exception:
+                pass
+            try:
+                await send_to_staff_topic(
+                    context,
+                    "depot",
+                    (
+                        f"🔓 <b>Слот звільнено (тайм-аут 36 год) — Договір № {order.contract_number}</b>\n"
+                        f"Дата та час: <b>{order.rental_date} о {order.rental_time_slot or '—'}</b> ({html.escape(str(order.wagon_type))})\n"
+                        f"Клієнт не завантажив договір у встановлений термін — слот повернуто у вільний пул."
                     ),
                 )
             except Exception:
@@ -2255,7 +2583,7 @@ async def check_rental_timeouts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         f"⌛ <b>Час бронювання слоту за Договором № {order.contract_number} вичерпано (36 годин).</b>\n\n"
                         f"Оскільки підписаний договір не було завантажено у встановлений термін, бронювання часу "
                         f"({order.rental_date} {order.rental_time_slot or ''}) автоматично знято. "
-                        f"Ви можете оформити нову заявку в розділі «🚋 Оренда та екскурсії»."
+                        f"Ви можете оформити нову заявку в розділі «🚋 Оренда електротранспорту»."
                     ),
                     reply_markup=timeout_kb,
                     parse_mode=ParseMode.HTML,
@@ -2266,16 +2594,92 @@ async def check_rental_timeouts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.error(f"Помилка перевірки 36-годинних тайм-аутів оренди: {exc}")
 
 
+async def send_rental_pre_trip_reminders_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Надсилає автоматичні нагадування перед рейсом ('vehicle_assigned') за ~24 год та за ~2 год
+    клієнту і в тему Депо КП «ОМЕТ».
+    """
+    try:
+        due_24h, due_2h = await db.get_orders_due_for_pre_trip_reminders()
+        for order in due_24h:
+            await db.update_rental_order_fields(order.id, {"reminder_sent": True})
+            safe_pickup = html.escape(str(order.pickup_stop or ""))
+            safe_board = html.escape(str(order.assigned_board_number or "—"))
+            safe_driver = html.escape(str(order.assigned_driver_name or "—"))
+            safe_dphone = html.escape(str(order.assigned_driver_phone or "—"))
+            try:
+                await context.bot.send_message(
+                    chat_id=order.user_id,
+                    text=(
+                        f"🔔 <b>НАГАДУВАННЯ ПРО ОРЕНДУ ТРАМВАЯ (ЗА 24 ГОДИНИ)</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"• 📄 <b>Договір:</b> <b>№ {order.contract_number}</b>\n"
+                        f"• 📅 <b>Подача вагона:</b> <b>{order.rental_date} о {order.rental_time_slot}</b>\n"
+                        f"• 📍 <b>Пункт посадки:</b> {safe_pickup}\n"
+                        f"• 🚋 <b>Борт №:</b> <b>{safe_board}</b> | <b>Водій:</b> {safe_driver} (<code>{safe_dphone}</code>)\n\n"
+                        f"Рекомендуємо прибути на пункт посадки за 10–15 хвилин до відправлення."
+                    ),
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🗑️ Приховати повідомлення", callback_data="rental_del_file")]
+                    ]),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as err:
+                logger.warning(f"Не вдалося надіслати 24h нагадування клієнту #{order.id}: {err}")
+            try:
+                await send_to_staff_topic(
+                    context,
+                    "depot",
+                    (
+                        f"🔔 <b>НАГАДУВАННЯ ДЕПО (ЗА 24 ГОД ДО ВИПУСКУ): Договір № {order.contract_number}</b>\n"
+                        f"📅 Подача: <b>{order.rental_date} о {order.rental_time_slot}</b> | Зупинка: <b>{safe_pickup}</b>\n"
+                        f"🚋 Борт <b>№{safe_board}</b> | Водій: <b>{safe_driver}</b> (<code>{safe_dphone}</code>)\n"
+                        f"👤 Замовник: {html.escape(str(order.company_name or order.user_full_name))} (<code>{html.escape(str(order.user_phone))}</code>)"
+                    ),
+                )
+            except Exception:
+                pass
+
+        for order in due_2h:
+            await db.update_rental_order_fields(order.id, {"reminder_2h_sent": True})
+            safe_pickup = html.escape(str(order.pickup_stop or ""))
+            safe_board = html.escape(str(order.assigned_board_number or "—"))
+            safe_driver = html.escape(str(order.assigned_driver_name or "—"))
+            safe_dphone = html.escape(str(order.assigned_driver_phone or "—"))
+            try:
+                await context.bot.send_message(
+                    chat_id=order.user_id,
+                    text=(
+                        f"⏰ <b>ВАШ ТРАМВАЙ ВИРУШАЄ ВЖЕ ЗА 2 ГОДИНИ!</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"• 📄 <b>Договір:</b> <b>№ {order.contract_number}</b>\n"
+                        f"• 📅 <b>Час посадки:</b> <b>{order.rental_date} о {order.rental_time_slot}</b>\n"
+                        f"• 📍 <b>Зупинка:</b> {safe_pickup}\n"
+                        f"• 🚋 <b>Борт №{safe_board}</b> | <b>Водій:</b> {safe_driver} (<code>{safe_dphone}</code>)\n\n"
+                        f"Бажаємо приємної поїздки Одесою з КП «ОМЕТ»! 🚋"
+                    ),
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🗑️ Приховати повідомлення", callback_data="rental_del_file")]
+                    ]),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as err:
+                logger.warning(f"Не вдалося надіслати 2h нагадування клієнту #{order.id}: {err}")
+    except Exception as exc:
+        logger.error(f"Помилка фонової розсилки нагадувань перед рейсом: {exc}")
+
+
 def is_rental_staff_member(user_id: int, chat_id: Optional[int] = None) -> bool:
-    """Перевіряє, чи має користувач повноваження співробітника штабу оренди."""
-    if int(user_id) == VALENTIN_ADMIN_ID or int(user_id) in RENTAL_ALLOWED_USER_IDS:
+    """
+    Перевіряє повноваження співробітника штабу оренди.
+    Бета-клієнти з RENTAL_ALLOWED_USER_IDS НЕ мають доступу до штабних функцій.
+    У приватних повідомленнях (DM) доступ має лише супер-адміністратор (VALENTIN_ADMIN_ID).
+    """
+    uid = int(user_id)
+    if uid == VALENTIN_ADMIN_ID:
         return True
     if chat_id is not None and int(chat_id) == get_active_staff_chat_id():
         return True
-    cfg = _load_runtime_staff_config()
-    for role_uids in cfg.get("roles", {}).values():
-        if int(user_id) in [int(x) for x in role_uids]:
-            return True
     return False
 
 
@@ -2429,7 +2833,8 @@ async def handle_depot_slots_callback(update: Update, context: ContextTypes.DEFA
         return
 
     if action == "add_prompt":
-        _PENDING_STAFF_INPUT[(chat_id, user_id)] = {"mode": "depot_add_slot"}
+        slot_thread = getattr(query.message, "message_thread_id", None) if query.message else None
+        _set_pending_staff_input(chat_id, slot_thread, user_id, {"mode": "depot_add_slot"})
         await query.answer("Режим додавання активовано")
         await query.edit_message_text(
             "➕ <b>ДОДАВАННЯ ВІЛЬНИХ СЛОТІВ ДЛЯ РЕТРО-ТРАМВАЇВ</b>\n"
@@ -2518,7 +2923,11 @@ async def handle_depot_slots_callback(update: Update, context: ContextTypes.DEFA
     if action == "confirm_del":
         if len(parts) < 4:
             return
-        slot_id = int(parts[2])
+        try:
+            slot_id = int(parts[2])
+        except (ValueError, TypeError):
+            await query.answer("⚠️ Некоректний ID слота.", show_alert=True)
+            return
         target_date = parts[3]
 
         success = await db.delete_rental_slot_by_id(slot_id)
@@ -2579,7 +2988,7 @@ def render_analytics_main_menu() -> Tuple[str, InlineKeyboardMarkup]:
         "📊 <b>АНАЛІТИЧНИЙ ПУЛЬТ ОРЕНДИ ТРАМВАЇВ КП «ОМЕТ»</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Оберіть потрібний звіт або аналітику дій підрозділів:\n\n"
-        "• <b>Звіт за тиждень</b> — зведені KPI, дохід, пробіг Wialon, SLA підрозділів\n"
+        "• <b>Звіт за тиждень</b> — зведені KPI, дохід, пробіг КП «ОМЕТ», SLA підрозділів\n"
         "• <b>Звіт за місяць</b> — повна динаміка виконання та завантаження\n"
         "• <b>Звіт по замовленню</b> — детальний хронометраж узгодження конкретного договору\n"
         "• <b>Останні дії персоналу</b> — журнал аудиту (Audit Log) в реальному часі"
@@ -2620,17 +3029,17 @@ async def render_period_analytics_text(days: int) -> str:
         f"• Загальний дохід: <b>{data['total_revenue_uah']:,.2f} грн</b>\n"
         f"• Без ПДВ: {data['without_vat_uah']:,.2f} грн\n"
         f"• ПДВ (20%): {data['vat_uah']:,.2f} грн\n\n"
-        f"🚋 <b>Рухомий склад та Wialon:</b>\n"
-        f"• Загальний кілометраж Wialon: <b>{data['total_km']:.2f} км</b>\n"
+        f"🚋 <b>Рухомий склад та маршрутний розрахунок:</b>\n"
+        f"• Загальний кілометраж КП «ОМЕТ»: <b>{data['total_km']:.2f} км</b>\n"
         f"• Ретро МТВ-82: <b>{data['mtv_count']}</b> замовлень\n"
         f"• Відкритий №914: <b>{data['open_914_count']}</b> замовлень\n\n"
         f"⏱️ <b>Середній час реакції служб (SLA):</b>\n"
-        f"• 🚦 Служба руху (ВУПтаП): <b>{fmt_sla(sla.get('vuptap'))}</b>\n"
+        f"• 🚦 ВУПтаП: <b>{fmt_sla(sla.get('vuptap'))}</b>\n"
         f"• ⚖️ Юридичний відділ: <b>{fmt_sla(sla.get('legal'))}</b>\n"
         f"• 💳 Бухгалтерія: <b>{fmt_sla(sla.get('accounting'))}</b>\n"
         f"• 🚋 ДЕПО та ВРМ: <b>{fmt_sla(sla.get('depot'))}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<i>Дані розраховано на основі журналу дій та системи Wialon.</i>"
+        f"<i>Дані розраховано на основі журналу дій та нормативної маршрутної бази КП «ОМЕТ».</i>"
     )
 
 
@@ -2689,12 +3098,12 @@ async def render_order_timeline_text(order_id: int) -> Tuple[str, InlineKeyboard
     lines = [
         f"📑 <b>ХРОНОМЕТРАЖ ТА АУДИТ ДОГОВОРУ № {order.contract_number}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"👤 <b>Замовник:</b> {order.user_full_name} ({order.user_phone})",
-        f"🚋 <b>Вагон:</b> {order.wagon_type}",
+        f"👤 <b>Замовник:</b> {html.escape(str(order.company_name or order.user_full_name))} ({html.escape(str(order.user_phone))})",
+        f"🚋 <b>Вагон:</b> {html.escape(str(order.wagon_type))}",
         f"📅 <b>Дата та час рейсу:</b> {order.rental_date} о {order.rental_time_slot or 'не узгоджено'}",
-        f"📍 <b>Маршрут:</b> {order.pickup_stop} ➡️ {order.dropoff_stop}",
-        f"💰 <b>Сума до сплати:</b> {float(order.total_price_uah or 0):.2f} грн",
-        f"🚥 <b>Поточний статус:</b> <code>{order.status}</code>",
+        f"📍 <b>Маршрут:</b> {html.escape(str(order.pickup_stop))} ➡️ {html.escape(str(order.dropoff_stop))}",
+        f"💰 <b>Сума до сплати:</b> {format_money_ua(float(order.total_price_uah or 0))} грн",
+        f"🚥 <b>Поточний статус:</b> <code>{html.escape(str(order.status))}</code>",
         "━━━━━━━━━━━━━━━━━━━━",
         "📜 <b>ТАЙМЛАЙН ДІЙ ПІДРОЗДІЛІВ:</b>",
     ]
@@ -2705,8 +3114,8 @@ async def render_order_timeline_text(order_id: int) -> Tuple[str, InlineKeyboard
         for idx, lg in enumerate(logs, start=1):
             t_str = lg.created_at.strftime("%d.%m.%Y %H:%M") if lg.created_at else "—"
             lines.append(
-                f"{idx}. <b>{t_str}</b> | <b>{lg.actor_role or 'Система'}</b> ({lg.actor_name or '—'})\n"
-                f"   ↳ <i>{lg.details or lg.action}</i>"
+                f"{idx}. <b>{t_str}</b> | <b>{html.escape(str(lg.actor_role or 'Система'))}</b> ({html.escape(str(lg.actor_name or '—'))})\n"
+                f"   ↳ <i>{html.escape(str(lg.details or lg.action))}</i>"
             )
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -2732,8 +3141,8 @@ async def render_recent_actions_text() -> Tuple[str, InlineKeyboardMarkup]:
             t_str = lg.created_at.strftime("%d.%m %H:%M") if lg.created_at else "—"
             order_ref = f"№{lg.order_id}" if lg.order_id else "Загальне"
             lines.append(
-                f"{idx}. <b>{t_str}</b> [{order_ref}] <b>{lg.actor_role}</b> ({lg.actor_name}):\n"
-                f"   ↳ <code>{lg.action}</code>: {lg.details}"
+                f"{idx}. <b>{t_str}</b> [{order_ref}] <b>{html.escape(str(lg.actor_role or 'Система'))}</b> ({html.escape(str(lg.actor_name or '—'))}):\n"
+                f"   ↳ <code>{html.escape(str(lg.action))}</code>: {html.escape(str(lg.details or ''))}"
             )
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     kb = InlineKeyboardMarkup([
@@ -2809,7 +3218,11 @@ async def handle_analytics_callback(update: Update, context: ContextTypes.DEFAUL
     if action == "order":
         if len(parts) < 3:
             return
-        order_id = int(parts[2])
+        try:
+            order_id = int(parts[2])
+        except (ValueError, TypeError):
+            await query.answer("⚠️ Некоректний ID замовлення.", show_alert=True)
+            return
         text, kb = await render_order_timeline_text(order_id)
         await query.answer()
         try:

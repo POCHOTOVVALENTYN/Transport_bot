@@ -1,7 +1,7 @@
 # Легкий набір залежностей для сервера з обмеженою RAM (без PostgreSQL)
 # Використовується SQLite замість PostgreSQL для економії пам'яті
 
-python-telegram-bot==20.3
+python-telegram-bot[job-queue]==20.3
 python-dotenv==1.0.0
 google-auth-oauthlib==1.2.0
 google-auth-httplib2==0.2.0
